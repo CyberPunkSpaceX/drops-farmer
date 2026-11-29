@@ -1,0 +1,38 @@
+# Drops Farmer config. Copy to config.toml and edit.
+# Anything you leave out falls back to a sensible default.
+
+[general]
+data_dir = "data"          # tokens + logs live here. Do NOT share or commit this folder.
+refresh_minutes = 15       # re-check campaigns (and auto-claim) this often while watching
+idle_minutes = 5           # nap length when there's nothing to mine
+stall_minutes = 20         # no progress for this long -> abandon the channel, try another
+log_level = "INFO"         # DEBUG if you enjoy reading walls of JSON
+discord_webhook = ""       # optional: ping a Discord channel on every claim
+proxy = ""                 # optional: e.g. "http://127.0.0.1:8080"
+
+[twitch]
+enabled = true
+# Games in priority order (exact Twitch names). Empty = mine everything, ending-soonest first.
+priority = []              # e.g. ["Rust", "Marvel Rivals", "Escape from Tarkov"]
+priority_only = false      # true = ignore games not listed above
+exclude = []               # games to never mine
+channel_blacklist = []     # channel logins to never watch
+include_unlinked = false   # mine campaigns whose game account isn't linked (you won't get the item)
+skip_impossible = true     # skip drops that can't finish before the campaign ends
+
+# Twitch occasionally rotates its GQL query hashes. If the log yells
+# "hash ... is outdated", paste the new one here, e.g.:
+# [twitch.gql_hashes]
+# Inventory = "8337eb8541b314040b0edde0c09c5c7a2783ba1960aa9edfbf3bac16d0fec404"
+
+[kick]
+enabled = true
+priority = []              # e.g. ["Rust"]
+priority_only = false
+exclude = []
+channel_blacklist = []
+skip_impossible = true
+# Login: leave both empty and run `python -m dropsfarmer login kick` to paste your token,
+# or set one of these:
+session_token = ""         # value of the kick.com `session_token` cookie
+cookies_file = ""          # or a Netscape cookies.txt exported from kick.com

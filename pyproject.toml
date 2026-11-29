@@ -1,0 +1,19 @@
+[project]
+name = "dropsfarmer"
+version = "0.1.0"
+description = "Twitch + Kick drops farmer with auto-claim"
+requires-python = ">=3.11"
+dependencies = ["curl_cffi>=0.13"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+dropsfarmer = "dropsfarmer.cli:main"
+
+[tool.setuptools]
+packages = ["dropsfarmer"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

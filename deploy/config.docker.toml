@@ -1,0 +1,30 @@
+# Config baked into the Docker image. To change it on the swarm, mount your own file
+# over /app/config.toml (a docker config works nicely). Tokens live in /data (a volume).
+
+[general]
+data_dir = "/data"
+refresh_minutes = 15
+idle_minutes = 5
+stall_minutes = 20
+log_level = "INFO"
+status_port = 8089
+discord_webhook = ""
+
+[twitch]
+enabled = true
+priority = []
+priority_only = false
+exclude = []
+channel_blacklist = []
+include_unlinked = false
+skip_impossible = true
+
+[kick]
+enabled = true
+priority = []
+priority_only = false
+exclude = []
+channel_blacklist = []
+skip_impossible = true
+# The Kick session_token comes from the swarm secret of the same name
+session_token_file = "/run/secrets/dropsfarmer_kick_session_token"
