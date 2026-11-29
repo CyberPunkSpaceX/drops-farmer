@@ -65,8 +65,8 @@ const TITLES = {twitch:'Twitch', kick:'Kick'};
 
 GAMES_BODY = """
 <h1>🎮 Pick games to farm</h1>
-<p class="muted">Games with drops running right now come first (pulled live from Twitch and Kick), then games that
-often run drops. <b>Pick</b> a game to farm it first; the order of your picks is the priority. <b>Never</b> blocks a game.
+<p class="muted">Nothing is farmed until you pick it. Games with drops running right now come first (pulled live
+from Twitch and Kick), then games that have run drops before. <b>Pick</b> a game to farm it first; the order of your picks is the priority. <b>Never</b> blocks a game.
 Saving here overrides the game lists in config.toml for every account on that platform.</p>
 <div id="platforms">Loading...</div>
 """
@@ -87,7 +87,7 @@ function render(platform, data){
       el('button', {class:'ghost sm', title:'Move up', onclick: () => { if (i) { st.priority.splice(i-1, 0, st.priority.splice(i, 1)[0]); dirty(); } }}, '↑'), ' ',
       el('button', {class:'ghost sm', title:'Move down', onclick: () => { if (i < st.priority.length-1) { st.priority.splice(i+1, 0, st.priority.splice(i, 1)[0]); dirty(); } }}, '↓'), ' ',
       el('button', {class:'ghost sm', title:'Remove', onclick: () => { st.priority.splice(i, 1); dirty(); }}, '✕'))));
-    if (!st.priority.length) picks.append(el('li', {class:'muted', text: st.mode === 'only' ? 'Pick at least one game below.' : 'No picks: every game with drops is fair game, soonest-ending first.'}));
+    if (!st.priority.length) picks.append(el('li', {class:'muted', text: st.mode === 'only' ? 'No games picked, so the farmer is resting. Pick some below.' : 'No picks: every game with drops is fair game, soonest-ending first.'}));
     never.replaceChildren();
     st.exclude.forEach((g, i) => never.append(el('span', {}, g,
       el('button', {class:'ghost sm', title:'Allow again', onclick: () => { st.exclude.splice(i, 1); dirty(); }}, '✕'))));
@@ -104,7 +104,7 @@ function render(platform, data){
       const info = el('div', {class:'name'}, el('b', {text: g.name}),
         g.active ? el('span', {class:'badge live', text: g.active + ' live campaign' + (g.active > 1 ? 's' : '')}) : null,
         g.upcoming ? el('span', {class:'badge', text: g.upcoming + ' upcoming'}) : null,
-        !g.live ? el('span', {class:'badge', text: 'often has drops'}) : null,
+        !g.live ? el('span', {class:'badge', text: 'no drops live right now'}) : null,
         g.unlinked ? el('span', {class:'badge warn', text: 'account not linked'}) : null);
       if (g.unlinked && g.link_url) info.append(' ', el('a', {href: g.link_url, target:'_blank', rel:'noopener noreferrer', text:'link it'}));
       list.append(el('div', {class:'row'}, art(g.image), info,

@@ -10,10 +10,11 @@ log_level = "INFO"
 status_port = 8089
 discord_webhook = ""
 
+# Farm nothing until you pick games on the /games page (only_picks with no picks = idle).
 [twitch]
 enabled = true
 priority = []
-priority_only = false
+priority_only = true
 exclude = []
 channel_blacklist = []
 include_unlinked = false
@@ -22,7 +23,7 @@ skip_impossible = true
 [kick]
 enabled = true
 priority = []
-priority_only = false
+priority_only = true
 exclude = []
 channel_blacklist = []
 skip_impossible = true
