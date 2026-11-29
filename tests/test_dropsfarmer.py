@@ -304,3 +304,120 @@ def test_status_page_serves_html_and_json():
     assert "ABCD1234" in out["/"] and "Hoodie &lt;b&gt;" in out["/"]
     assert '"code": "ABCD1234"' in out["/api/status"]
     assert out["/healthz"].endswith("ok")
+
+
+async def _http(port, method, path, body=b"", headers=None):
+    r, w = await asyncio.open_connection("127.0.0.1", port)
+    hdrs = {"Host": "x", "Content-Length": str(len(body)), **(headers or {})}
+    head = "".join(f"{k}: {v}\r\n" for k, v in hdrs.items())
+    w.write(f"{method} {path} HTTP/1.1\r\n{head}\r\n".encode() + body)
+    await w.drain()
+    raw = (await r.read()).decode()
+    w.close()
+    status_line, _, rest = raw.partition("\r\n")
+    return int(status_line.split()[1]), rest.split("\r\n\r\n", 1)[1]
+
+
+def test_login_page_kick_token_post():
+    import json as _json
+    from dropsfarmer.status import Status, serve
+
+    got = {}
+
+    async def action(data):
+        if data["token"] == "bad":
+            raise ValueError("Kick rejected that token")
+        got["token"] = data["token"]
+        return "farmer_bob"
+
+    async def go():
+        st = Status()
+        st.actions["kick_token"] = action
+        server = await serve(st, 0, "127.0.0.1")
+        port = server.sockets[0].getsockname()[1]
+        good = _json.dumps({"token": "123|abc"}).encode()
+        res = {
+            "page": await _http(port, "GET", "/login"),
+            "nocsrf": await _http(port, "POST", "/api/login/kick", good),
+            "ok": await _http(port, "POST", "/api/login/kick", good, {"X-Requested-With": "dropsfarmer"}),
+            "bad": await _http(port, "POST", "/api/login/kick", b'{"token":"bad"}', {"X-Requested-With": "dropsfarmer"}),
+            "twitch": await _http(port, "POST", "/api/login/twitch", good, {"X-Requested-With": "dropsfarmer"}),
+        }
+        server.close()
+        return res
+
+    res = asyncio.run(go())
+    assert res["page"][0] == 200 and "Send Kick login" in res["page"][1]
+    assert res["nocsrf"][0] == 403
+    assert res["ok"][0] == 200 and "farmer_bob" in res["ok"][1] and got["token"] == "123|abc"
+    assert res["bad"][0] == 400 and "rejected" in res["bad"][1]
+    assert res["twitch"][0] == 404
+
+
+def test_kick_set_token_validates(monkeypatch, tmp_path):
+    from dropsfarmer.engine import LoginRequired
+    cfg = Config(data_dir=tmp_path)
+    p = kick.KickPlatform(PlatformConfig(), cfg, Store(tmp_path))
+
+    async def fake_validate():
+        p.username = "bob"
+        return p.token.startswith("good")
+
+    monkeypatch.setattr(p, "_validate", fake_validate)
+    assert asyncio.run(p.set_token("good" + "x" * 30)) == "bob"
+    assert Store(tmp_path).load("kick")["session_token"].startswith("good")
+    with pytest.raises(LoginRequired):
+        asyncio.run(p.set_token("nope" + "x" * 30))
+    assert p.token.startswith("good")  # bad token doesn't clobber the good one
+    with pytest.raises(LoginRequired):
+        asyncio.run(p.set_token("short"))
+
+
+def test_farmer_waits_for_login_then_relogs_after_expiry(monkeypatch):
+    import dropsfarmer.engine as engine
+    from dropsfarmer.engine import LoginRequired
+    monkeypatch.setattr(engine, "jitter", lambda s, spread=0.15: s)
+
+    class Flaky(FakePlatform):
+        def __init__(self):
+            super().__init__()
+            self.has_token = False
+            self.logins = 0
+            self.fetches = 0
+
+        async def login(self, interactive=True):
+            if not self.has_token:
+                raise LoginRequired("no token")
+            self.logins += 1
+            return "tester"
+
+        async def fetch_campaigns(self):
+            self.fetches += 1
+            if self.fetches == 1:
+                self.has_token = False
+                raise LoginRequired("token expired")
+            return []
+
+    fp = Flaky()
+    cfg = Config(data_dir=Path("/nonexistent-dropsfarmer"), idle_minutes=0.001)
+    f = engine.Farmer(fp, PlatformConfig(), cfg)
+
+    async def go():
+        task = asyncio.create_task(f.run())
+        await asyncio.sleep(0.05)
+        assert fp.logins == 0          # stuck waiting for a login, not spinning
+        fp.has_token = True
+        f.wake.set()                   # the login page hands over a token
+        await asyncio.sleep(0.05)
+        assert fp.fetches >= 1         # logged in and fetched; that fetch said "expired"
+        fp.has_token = True
+        f.wake.set()
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            if fp.logins >= 2 and fp.fetches >= 2:
+                break
+        f.stop.set()
+        await asyncio.wait_for(task, 5)
+
+    asyncio.run(go())
+    assert fp.logins >= 2 and fp.fetches >= 2

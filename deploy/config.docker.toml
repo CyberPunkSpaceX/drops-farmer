@@ -26,5 +26,5 @@ priority_only = false
 exclude = []
 channel_blacklist = []
 skip_impossible = true
-# The Kick session_token comes from the swarm secret of the same name
+# Log in on the status page (/login). An optional docker secret still works as a fallback:
 session_token_file = "/run/secrets/dropsfarmer_kick_session_token"

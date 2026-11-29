@@ -22,6 +22,8 @@ class Status:
         self.started = now()
         self.platforms: dict[str, dict[str, Any]] = {}
         self.claims: list[dict[str, str]] = []
+        # name -> async callable(dict) -> str, used by the login page (e.g. "kick_token")
+        self.actions: dict[str, Any] = {}
 
     def p(self, name: str) -> dict[str, Any]:
         return self.platforms.setdefault(name, {"state": "starting", "account": "", "login": None,
@@ -50,6 +52,8 @@ def render_html(s: dict[str, Any]) -> str:
     for name, p in s["platforms"].items():
         rows = []
         login = p.get("login")
+        if p.get("state") == "needs login" and not login:
+            rows.append('<div class="login">Not logged in. <a href="/login">Log in here</a>.</div>')
         if login:
             rows.append(f'<div class="login">Log in: open <a href="{_esc(login["uri"])}" target="_blank">'
                         f'{_esc(login["uri"])}</a> and enter <code>{_esc(login["code"])}</code></div>')
@@ -84,27 +88,181 @@ a{{color:var(--accent)}}</style></head><body>
 <h1>⛏ Drops Farmer <span class="muted">v{_esc(s['version'])} · up since {_esc(s['started'])}</span></h1>
 {''.join(cards) or '<p>Warming up...</p>'}
 <section><h2>Recent claims</h2><ul>{claims}</ul></section>
-<p class="muted">JSON at <a href="/api/status">/api/status</a>. Refreshes every 15 s.</p></body></html>"""
+<p class="muted"><a href="/login">Log in / change accounts</a> · JSON at <a href="/api/status">/api/status</a> · refreshes every 15 s.</p></body></html>"""
+
+
+LOGIN_CSS = """
+:root{--bg:#f6f6f4;--fg:#1d1d1b;--card:#fff;--muted:#6b6b66;--accent:#7c3aed;--ok:#067647;--err:#b42318;--line:#e3e3de}
+@media (prefers-color-scheme:dark){:root{--bg:#151514;--fg:#ececea;--card:#1f1f1d;--muted:#9a9a94;--accent:#a78bfa;--ok:#47cd89;--err:#f97066;--line:#33332f}}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,sans-serif;margin:0 auto;padding:16px;max-width:760px}
+section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 18px;margin:14px 0}
+h1{font-size:22px;margin:8px 0} h2{font-size:18px;margin:2px 0 8px} ol{padding-left:20px} li{margin:6px 0}
+.muted{color:var(--muted);font-size:13px} .ok{color:var(--ok)} .err{color:var(--err)}
+.code{font:700 28px/1.2 ui-monospace,monospace;letter-spacing:4px;margin:6px 0}
+.bm{display:inline-block;background:var(--accent);color:#fff;padding:8px 14px;border-radius:8px;text-decoration:none;font-weight:600;cursor:grab}
+textarea{width:100%;min-height:70px;font:13px ui-monospace,monospace;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg)}
+button{background:var(--accent);color:#fff;border:0;padding:8px 14px;border-radius:8px;font-weight:600;cursor:pointer}
+a{color:var(--accent)} details{margin-top:10px}
+"""
+
+LOGIN_JS = r"""
+const bm = "javascript:(()=>{if(location.hostname.indexOf('kick.com')<0){alert('Open kick.com and log in first, then click this bookmark.');return}"
+  + "var m=document.cookie.match(/(?:^|;\\s*)session_token=([^;]+)/);"
+  + "if(!m){alert('Kick is hiding its login cookie from bookmarks. Use the paste box on the Drops Farmer login page instead.');return}"
+  + "window.open('" + location.origin + "/login#kick='+encodeURIComponent(decodeURIComponent(m[1])),'_blank')})()";
+document.getElementById('bm').href = bm;
+
+function show(el, ok, text){ el.className = ok ? 'ok' : 'err'; el.textContent = text; }
+
+async function sendKick(token){
+  const out = document.getElementById('kick-result');
+  show(out, true, 'Checking the token with Kick...');
+  try {
+    const r = await fetch('/api/login/kick', {method:'POST',
+      headers:{'Content-Type':'application/json','X-Requested-With':'dropsfarmer'},
+      body: JSON.stringify({token})});
+    const j = await r.json();
+    show(out, j.ok, j.message);
+    if (j.ok) document.getElementById('kick-token').value = '';
+  } catch (e) { show(out, false, 'Could not reach the farmer: ' + e); }
+  refresh();
+}
+
+document.getElementById('kick-send').onclick = () => {
+  const t = document.getElementById('kick-token').value.trim();
+  if (t) sendKick(t);
+};
+
+if (location.hash.startsWith('#kick=')) {
+  const t = decodeURIComponent(location.hash.slice(6));
+  history.replaceState(null, '', location.pathname);   // don't leave the token in the address bar
+  sendKick(t);
+}
+
+async function refresh(){
+  try {
+    const s = await (await fetch('/api/status', {cache:'no-store'})).json();
+    for (const name of ['twitch','kick']) {
+      const p = s.platforms[name], el = document.getElementById(name + '-state');
+      if (!el) continue;
+      if (!p) { el.textContent = 'Not enabled in this farmer.'; continue; }
+      if (p.account) show(el, true, 'Logged in as ' + p.account + ' (' + p.state + ')');
+      else show(el, false, p.state + (p.error ? ': ' + p.error : ''));
+    }
+    const tw = s.platforms.twitch, box = document.getElementById('twitch-code');
+    if (tw && tw.login) {
+      box.hidden = false;
+      document.getElementById('twitch-link').href = tw.login.uri;
+      document.getElementById('twitch-link').textContent = tw.login.uri;
+      document.getElementById('twitch-user-code').textContent = tw.login.code;
+    } else { box.hidden = true; }
+  } catch (e) {}
+}
+refresh(); setInterval(refresh, 4000);
+"""
+
+
+def render_login(s: dict[str, Any]) -> str:
+    return f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Drops Farmer Login</title><style>{LOGIN_CSS}</style></head><body>
+<h1>🔑 Log in to Drops Farmer</h1>
+<p class="muted"><a href="/">← back to the status page</a>. Logins are saved in the farmer's data volume and never leave this server.</p>
+
+<section><h2>Twitch</h2>
+<p id="twitch-state" class="muted">Checking...</p>
+<div id="twitch-code" hidden>
+<ol><li>Open <a id="twitch-link" target="_blank" rel="noopener"></a> (log in to Twitch there if it asks).</li>
+<li>Type this code:<div class="code" id="twitch-user-code"></div></li>
+<li>Click <b>Activate</b>. This page notices by itself within a few seconds.</li></ol></div>
+<p class="muted">The farmer asks Twitch for a code whenever it has no valid login, so if you see "Logged in", there's nothing to do.</p>
+</section>
+
+<section><h2>Kick</h2>
+<p id="kick-state" class="muted">Checking...</p>
+<ol>
+<li>Drag this button onto your browser's bookmarks bar (one time only): <a class="bm" id="bm" href="#">Send Kick login</a></li>
+<li>Go to <a href="https://kick.com" target="_blank" rel="noopener">kick.com</a> and log in as usual.</li>
+<li>While you're on kick.com, click the <b>Send Kick login</b> bookmark. A new tab opens here and says "Logged in as ...".</li>
+</ol>
+<p id="kick-result" class="muted"></p>
+<details><summary>Bookmark didn't work? Paste the token instead</summary>
+<p class="muted">On kick.com press F12 → Application → Cookies → https://kick.com, copy the value of <code>session_token</code>, paste it here.</p>
+<textarea id="kick-token" placeholder="session_token value" autocomplete="off" spellcheck="false"></textarea>
+<p><button id="kick-send">Save Kick login</button></p></details>
+</section>
+<p class="muted">Anyone who can open this page can log the farmer into a different account, so keep it LAN/VPN-only.</p>
+<script>{LOGIN_JS}</script></body></html>"""
+
+
+MAX_BODY = 16_384
+
+
+async def _read_request(reader: asyncio.StreamReader) -> tuple[str, str, dict[str, str], bytes]:
+    line = await asyncio.wait_for(reader.readline(), 10)
+    headers: dict[str, str] = {}
+    while True:
+        h = await asyncio.wait_for(reader.readline(), 10)
+        if h in (b"\r\n", b"\n", b""):
+            break
+        k, _, v = h.decode("latin-1").partition(":")
+        headers[k.strip().lower()] = v.strip()
+    parts = line.decode("latin-1").split()
+    method = parts[0].upper() if parts else "GET"
+    path = parts[1].split("?")[0] if len(parts) > 1 else "/"
+    body = b""
+    length = int(headers.get("content-length") or 0)
+    if 0 < length <= MAX_BODY:
+        body = await asyncio.wait_for(reader.readexactly(length), 10)
+    return method, path, headers, body
+
+
+REASONS = {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed"}
+
+
+async def handle_action(status: Status, path: str, headers: dict[str, str], body: bytes) -> tuple[int, dict]:
+    # A custom header can't be sent cross-site without a CORS preflight, which we never
+    # answer, so random web pages can't post logins into your farmer.
+    if headers.get("x-requested-with") != "dropsfarmer":
+        return 403, {"ok": False, "message": "missing X-Requested-With header"}
+    name = {"/api/login/kick": "kick_token"}.get(path)
+    action = status.actions.get(name or "")
+    if action is None:
+        return 404, {"ok": False, "message": "That platform isn't enabled in this farmer."}
+    try:
+        data = json.loads(body or b"{}")
+    except json.JSONDecodeError:
+        return 400, {"ok": False, "message": "bad JSON"}
+    try:
+        account = await action(data)
+    except Exception as exc:
+        return 400, {"ok": False, "message": str(exc)}
+    return 200, {"ok": True, "message": f"Logged in as {account}. Back to the fields!"}
 
 
 async def serve(status: Status, port: int, host: str = "0.0.0.0") -> asyncio.base_events.Server:
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            line = await asyncio.wait_for(reader.readline(), 10)
-            while (await asyncio.wait_for(reader.readline(), 10)) not in (b"\r\n", b"\n", b""):
-                pass
-            parts = line.decode("latin-1").split()
-            path = parts[1].split("?")[0] if len(parts) > 1 else "/"
-            if path == "/healthz":
-                code, ctype, body = 200, "text/plain", b"ok"
+            method, path, headers, body = await _read_request(reader)
+            if method == "POST" and path.startswith("/api/login/"):
+                code, payload = await handle_action(status, path, headers, body)
+                ctype, out = "application/json", json.dumps(payload).encode()
+            elif method not in ("GET", "HEAD"):
+                code, ctype, out = 405, "text/plain", b"read-only, except for logins"
+            elif path == "/healthz":
+                code, ctype, out = 200, "text/plain", b"ok"
             elif path == "/api/status":
-                code, ctype, body = 200, "application/json", json.dumps(status.snapshot()).encode()
+                code, ctype, out = 200, "application/json", json.dumps(status.snapshot()).encode()
             elif path == "/":
-                code, ctype, body = 200, "text/html; charset=utf-8", render_html(status.snapshot()).encode()
+                code, ctype, out = 200, "text/html; charset=utf-8", render_html(status.snapshot()).encode()
+            elif path == "/login":
+                code, ctype, out = 200, "text/html; charset=utf-8", render_login(status.snapshot()).encode()
             else:
-                code, ctype, body = 404, "text/plain", b"nothing here but tumbleweeds"
-            writer.write(f"HTTP/1.1 {code} {'OK' if code == 200 else 'Not Found'}\r\nContent-Type: {ctype}\r\n"
-                         f"Content-Length: {len(body)}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".encode() + body)
+                code, ctype, out = 404, "text/plain", b"nothing here but tumbleweeds"
+            writer.write(f"HTTP/1.1 {code} {REASONS.get(code, 'OK')}\r\nContent-Type: {ctype}\r\n"
+                         f"Content-Length: {len(out)}\r\nCache-Control: no-store\r\n"
+                         "Referrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\n"
+                         "Connection: close\r\n\r\n".encode() + (b"" if method == "HEAD" else out))
             await writer.drain()
         except Exception as exc:  # pragma: no cover - broken clients
             log.debug("status request failed: %s", exc)
@@ -112,7 +270,7 @@ async def serve(status: Status, port: int, host: str = "0.0.0.0") -> asyncio.bas
             writer.close()
 
     server = await asyncio.start_server(handle, host, port)
-    log.info("Status page on http://%s:%d/", host, port)
+    log.info("Status page on http://%s:%d/ (log in at /login)", host, port)
     return server
 
 

@@ -86,6 +86,15 @@ def _pcfg(config: Config, p: Platform):
     return config.twitch if p.name == "twitch" else config.kick
 
 
+def _token_action(farmer: Farmer):
+    async def action(data: dict) -> str:
+        account = await farmer.p.set_token(str(data.get("token", "")))  # type: ignore[attr-defined]
+        logging.getLogger(f"dropsfarmer.{farmer.p.name}").info("New login received from the login page: %s", account)
+        farmer.wake.set()   # stop napping, log in now
+        return account
+    return action
+
+
 async def cmd_run(config: Config, which: str | None) -> int:
     platforms = make_platforms(config, which)
     if not platforms:
@@ -98,6 +107,9 @@ async def cmd_run(config: Config, which: str | None) -> int:
     if config.status_port:
         server = await serve(status, config.status_port)
     farmers = [Farmer(p, _pcfg(config, p), config, notifier, status) for p in platforms]
+    for f in farmers:
+        if hasattr(f.p, "set_token"):
+            status.actions["kick_token"] = _token_action(f)
     interactive = sys.stdin.isatty()
     if interactive:
         # log in one at a time so terminal prompts don't trample each other
