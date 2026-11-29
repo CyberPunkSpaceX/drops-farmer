@@ -393,6 +393,7 @@ def parse_campaigns(public: Any, progress: Any = None) -> list[Campaign]:
                                   game_id=str(cat.get("id", "")), game_name=cat.get("name", "?"),
                                   game_slug=cat.get("slug", ""), starts_at=starts, ends_at=ends,
                                   linked=linked, link_url=c.get("connect_url", "") or "",
+                                  image=str(cat.get("image_url") or dig(cat, "banner", "url") or c.get("image_url") or ""),
                                   channels=channels, drops=drops, raw=c))
     if progress is not None:
         apply_progress(campaigns, progress)

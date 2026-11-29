@@ -456,4 +456,5 @@ def parse_campaign(data: dict, claimed_benefits: dict | None = None) -> Campaign
     return Campaign(platform="twitch", id=str(data["id"]), name=data.get("name", "?"),
                     game_id=str(game.get("id", "")), game_name=game.get("displayName") or game.get("name", "?"),
                     game_slug=game.get("slug", ""), starts_at=starts, ends_at=ends, linked=linked,
-                    link_url=data.get("accountLinkURL", ""), channels=channels, drops=drops, raw=data)
+                    link_url=data.get("accountLinkURL", ""), image=str(game.get("boxArtURL") or ""),
+                    channels=channels, drops=drops, raw=data)
