@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Any
 
 from . import __version__
+from .pages import GAMES_BODY, GAMES_JS, INVENTORY_BODY, INVENTORY_JS, render_page
 from .util import now
 
 log = logging.getLogger("dropsfarmer.status")
@@ -24,6 +25,9 @@ class Status:
         self.claims: list[dict[str, str]] = []
         # name -> async callable(dict) -> str, used by the login page (e.g. "kick_token")
         self.actions: dict[str, Any] = {}
+        self.games: Any = None                      # GameSettings, when the farmer runs
+        self.config_games: dict[str, dict[str, Any]] = {}   # config.toml picks, per platform
+        self.on_reselect: list[Any] = []            # callables: re-pick campaigns now
 
     def p(self, name: str) -> dict[str, Any]:
         return self.platforms.setdefault(name, {"state": "starting", "account": "", "login": None,
@@ -41,6 +45,43 @@ class Status:
     def snapshot(self) -> dict[str, Any]:
         return {"version": __version__, "started": self.started.isoformat(timespec="seconds"),
                 "platforms": self.platforms, "claims": self.claims}
+
+
+    def reselect(self) -> None:
+        for cb in self.on_reselect:
+            cb()
+
+    def games_payload(self) -> dict[str, Any]:
+        """Everything the /games page needs: live drop games, popular ones, and current picks."""
+        from .games import POPULAR, norm
+        out: dict[str, Any] = {}
+        for platform, popular in POPULAR.items():
+            accounts = [p for p in self.platforms.values() if p.get("platform") == platform]
+            if not accounts:
+                continue
+            live: dict[str, dict[str, Any]] = {}
+            for acct in accounts:
+                for c in acct.get("inventory") or []:
+                    g = live.setdefault(norm(c["game"]), {"name": c["game"], "image": c.get("image", ""),
+                                                          "active": 0, "upcoming": 0, "unlinked": False,
+                                                          "link_url": "", "ids": set()})
+                    if c["id"] in g["ids"]:
+                        continue
+                    g["ids"].add(c["id"])
+                    g["active" if c["state"] == "active" else "upcoming"] += 1
+                    g["image"] = g["image"] or c.get("image", "")
+                    if not c.get("linked", True):
+                        g["unlinked"], g["link_url"] = True, c.get("link_url", "")
+            games = [{k: v for k, v in g.items() if k != "ids"} | {"live": True} for g in live.values()]
+            games.sort(key=lambda g: (-g["active"], -g["upcoming"], g["name"].casefold()))
+            for name in popular:
+                if norm(name) not in live:
+                    games.append({"name": name, "image": "", "active": 0, "upcoming": 0,
+                                  "unlinked": False, "link_url": "", "live": False})
+            saved = self.games.get(platform) if self.games is not None else None
+            out[platform] = {"games": games, "saved": bool(saved),
+                             "settings": saved or self.config_games.get(platform, {"mode": "all", "priority": [], "exclude": []})}
+        return out
 
 
 def _esc(v: Any) -> str:
@@ -88,7 +129,7 @@ a{{color:var(--accent)}}</style></head><body>
 <h1>⛏ Drops Farmer <span class="muted">v{_esc(s['version'])} · up since {_esc(s['started'])}</span></h1>
 {''.join(cards) or '<p>Warming up...</p>'}
 <section><h2>Recent claims</h2><ul>{claims}</ul></section>
-<p class="muted"><a href="/login">Log in / change accounts</a> · JSON at <a href="/api/status">/api/status</a> · refreshes every 15 s.</p></body></html>"""
+<p class="muted"><a href="/games">Pick games</a> · <a href="/inventory">Inventory</a> · <a href="/login">Log in / change accounts</a> · JSON at <a href="/api/status">/api/status</a> · refreshes every 15 s.</p></body></html>"""
 
 
 LOGIN_CSS = """
@@ -236,6 +277,28 @@ async def _read_request(reader: asyncio.StreamReader) -> tuple[str, str, dict[st
 REASONS = {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed"}
 
 
+async def handle_games(status: Status, path: str, headers: dict[str, str], body: bytes) -> tuple[int, dict]:
+    if headers.get("x-requested-with") != "dropsfarmer":
+        return 403, {"ok": False, "message": "missing X-Requested-With header"}
+    if path == "/api/refresh":
+        status.reselect()
+        return 200, {"ok": True, "message": "Refreshing campaigns now."}
+    if status.games is None:
+        return 404, {"ok": False, "message": "Game picks aren't available in this mode."}
+    platform = path.strip("/").split("/")[-1]
+    try:
+        data = json.loads(body or b"{}")
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object")
+        status.games.update(platform, data)
+    except (ValueError, json.JSONDecodeError) as exc:
+        return 400, {"ok": False, "message": str(exc)}
+    status.reselect()
+    msg = ("Back to the config.toml game list." if data.get("reset")
+           else "Saved. The farmer is re-choosing what to watch.")
+    return 200, {"ok": True, "message": msg}
+
+
 async def handle_action(status: Status, path: str, headers: dict[str, str], body: bytes) -> tuple[int, dict]:
     # A custom header can't be sent cross-site without a CORS preflight, which we never
     # answer, so random web pages can't post logins into your farmer.
@@ -265,14 +328,23 @@ async def serve(status: Status, port: int, host: str = "0.0.0.0") -> asyncio.bas
             if method == "POST" and path.startswith("/api/login/"):
                 code, payload = await handle_action(status, path, headers, body)
                 ctype, out = "application/json", json.dumps(payload).encode()
+            elif method == "POST" and (path.startswith("/api/games/") or path == "/api/refresh"):
+                code, payload = await handle_games(status, path, headers, body)
+                ctype, out = "application/json", json.dumps(payload).encode()
             elif method not in ("GET", "HEAD"):
-                code, ctype, out = 405, "text/plain", b"read-only, except for logins"
+                code, ctype, out = 405, "text/plain", b"read-only, except for logins and game picks"
             elif path == "/healthz":
                 code, ctype, out = 200, "text/plain", b"ok"
             elif path == "/api/status":
                 code, ctype, out = 200, "application/json", json.dumps(status.snapshot()).encode()
             elif path == "/":
                 code, ctype, out = 200, "text/html; charset=utf-8", render_html(status.snapshot()).encode()
+            elif path == "/api/games":
+                code, ctype, out = 200, "application/json", json.dumps(status.games_payload()).encode()
+            elif path == "/games":
+                code, ctype, out = 200, "text/html; charset=utf-8", render_page("Pick games", GAMES_BODY, GAMES_JS).encode()
+            elif path == "/inventory":
+                code, ctype, out = 200, "text/html; charset=utf-8", render_page("Inventory", INVENTORY_BODY, INVENTORY_JS).encode()
             elif path == "/login":
                 code, ctype, out = 200, "text/html; charset=utf-8", render_login(status.snapshot()).encode()
             else:

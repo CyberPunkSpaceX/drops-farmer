@@ -524,3 +524,103 @@ def test_login_post_routes_to_the_right_account():
     a, b, c = asyncio.run(go())
     assert a[0] == 200 and b[0] == 200 and c[0] == 404
     assert seen == [("alt", "t1"), ("default", "t2")]
+
+
+# ------------------------------------------------------------------ games page + inventory
+
+def test_game_names_match_ignoring_case_and_punctuation():
+    cfg = PlatformConfig(priority=["The Finals"], exclude=["call of duty warzone"])
+    assert cfg.game_rank("THE FINALS") == 0
+    assert not cfg.wants_game("Call of Duty: Warzone")
+
+
+def test_game_settings_override_config_and_reset(tmp_path):
+    from dropsfarmer.games import GameSettings
+    gs = GameSettings(Store(tmp_path))
+    base = PlatformConfig(priority=["Rust"], exclude=["Apex Legends"])
+    assert gs.apply("twitch", base) is base   # nothing saved: config.toml rules
+    gs.update("twitch", {"mode": "only", "priority": ["Marvel Rivals", "marvel rivals", " Rust "],
+                         "exclude": ["Rust", "Fortnite"]})
+    cfg = GameSettings(Store(tmp_path)).apply("twitch", base)   # survives a restart
+    assert cfg.priority == ["Marvel Rivals", "Rust"] and cfg.priority_only
+    assert cfg.exclude == ["Fortnite"]          # a game can't be both picked and blocked
+    assert gs.apply("kick", base) is base       # per platform
+    with pytest.raises(ValueError):
+        gs.update("twitch", {"mode": "only", "priority": []})
+    with pytest.raises(ValueError):
+        gs.update("youtube", {"mode": "all"})
+    gs.update("twitch", {"reset": True})
+    assert gs.apply("twitch", base) is base
+
+
+def test_inventory_rows_explain_why_campaigns_are_skipped():
+    from dropsfarmer.engine import inventory_rows
+    cs = [mk_campaign("a", "Rust", 5), mk_campaign("b", "Apex", 5), mk_campaign("u", "Rust", 9, linked=False),
+          mk_campaign("done", "Rust", 3, remaining=0)]
+    cfg = PlatformConfig(priority=["Rust"], priority_only=True)
+    rows = inventory_rows(cs, rank_campaigns(cs, cfg), cfg)
+    by = {r["id"]: r for r in rows}
+    assert rows[0]["id"] == "a" and by["a"]["rank"] == 0
+    assert by["b"]["skip_reason"] == "game not picked"
+    assert by["u"]["skip_reason"] == "account not linked"
+    assert by["done"]["skip_reason"] == "nothing left to earn"
+    assert by["a"]["drops"][0]["required"] == 60
+
+
+def test_games_api_and_save(tmp_path):
+    import json as _json
+    from dropsfarmer.games import GameSettings
+    from dropsfarmer.status import Status, serve
+
+    async def go():
+        st = Status()
+        st.games = GameSettings(Store(tmp_path))
+        st.config_games["twitch"] = {"mode": "all", "priority": ["Rust"], "exclude": []}
+        st.set("twitch", platform="twitch", account_name="default", inventory=[
+            {"id": "1", "game": "Marvel Rivals", "state": "active", "linked": False, "link_url": "https://x", "image": ""},
+            {"id": "2", "game": "Marvel Rivals", "state": "upcoming", "linked": True, "image": ""}])
+        calls = []
+        st.on_reselect.append(lambda: calls.append(1))
+        server = await serve(st, 0, "127.0.0.1")
+        port = server.sockets[0].getsockname()[1]
+        out = {"api": await _http(port, "GET", "/api/games"), "page": await _http(port, "GET", "/games"),
+               "inv": await _http(port, "GET", "/inventory")}
+        body = _json.dumps({"mode": "only", "priority": ["Marvel Rivals"]}).encode()
+        out["nocsrf"] = await _http(port, "POST", "/api/games/twitch", body)
+        out["save"] = await _http(port, "POST", "/api/games/twitch", body, {"X-Requested-With": "dropsfarmer"})
+        out["bad"] = await _http(port, "POST", "/api/games/twitch", b'{"mode":"weird"}', {"X-Requested-With": "dropsfarmer"})
+        out["refresh"] = await _http(port, "POST", "/api/refresh", b"", {"X-Requested-With": "dropsfarmer"})
+        out["after"] = await _http(port, "GET", "/api/games")
+        server.close()
+        return out, calls
+
+    out, calls = asyncio.run(go())
+    api = _json.loads(out["api"][1])
+    assert set(api) == {"twitch"}   # kick isn't running here
+    games = api["twitch"]["games"]
+    assert games[0] == {"name": "Marvel Rivals", "image": "", "active": 1, "upcoming": 1, "unlinked": True,
+                        "link_url": "https://x", "live": True}
+    assert any(g["name"] == "Rust" and not g["live"] for g in games)
+    assert not any(g["name"] == "Marvel Rivals" and not g["live"] for g in games)   # no duplicate
+    assert api["twitch"]["settings"]["priority"] == ["Rust"] and not api["twitch"]["saved"]
+    assert out["page"][0] == 200 and "Pick games" in out["page"][1] and out["inv"][0] == 200
+    assert out["nocsrf"][0] == 403 and out["save"][0] == 200 and out["bad"][0] == 400
+    assert out["refresh"][0] == 200 and len(calls) == 2
+    after = _json.loads(out["after"][1])["twitch"]
+    assert after["saved"] and after["settings"]["mode"] == "only"
+
+
+def test_new_game_picks_interrupt_the_current_watch(monkeypatch):
+    import dropsfarmer.engine as engine
+    monkeypatch.setattr(engine, "jitter", lambda s, spread=0.15: s)
+    fp = FakePlatform()
+    fp.camp.drops[0].current_minutes = 0   # far from done, so only a reselect ends the watch
+    farmer = Farmer(fp, PlatformConfig(), Config(refresh_minutes=60))
+
+    async def go():
+        task = asyncio.ensure_future(farmer.watch(fp.camp, fp.channels[0]))
+        await asyncio.sleep(0.05)
+        farmer.request_reselect()
+        await asyncio.wait_for(task, 1)
+
+    asyncio.run(go())

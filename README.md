@@ -125,6 +125,22 @@ discord_webhook = "https://discord.com/api/webhooks/..."   # ping on claim
 With an empty `priority`, the farmer mines every campaign you're eligible for, ending
 soonest first. Drops that can't be finished before their campaign ends are skipped.
 
+## The web pages
+
+When `status_port` is set (it is in Docker), the farmer serves a few pages:
+
+| Page | What it's for |
+|---|---|
+| `/` | Status: what each account is watching, recent claims |
+| `/games` | **Pick games.** Games with live drop campaigns come first, then games that often run drops. ☆ Pick a game to farm it first (use ↑ ↓ to set the order), or block it with **Never**. Choose "Only farm my picks" to ignore everything else. Type a game that isn't listed and press Enter to add it. |
+| `/inventory` | Every current and upcoming campaign per account, with each drop's progress, what's claimed, what's #1 in line, why the others are skipped, and a link when a game account isn't linked yet. **Refresh campaigns now** skips the wait. |
+| `/login` | Twitch code and Kick login |
+
+Picks saved on `/games` are stored in the data volume (`games.json`). They replace `priority`,
+`priority_only` and `exclude` from config.toml for every account on that platform, and the farmer
+switches right away. **Use config.toml instead** on that page undoes it. Game names match ignoring
+case and punctuation, so "THE FINALS" and "The Finals" are the same game.
+
 ## Docker / Docker Swarm
 
 Every push to `main` builds `ghcr.io/cyberpunkspacex/drops-farmer:latest` (plus a

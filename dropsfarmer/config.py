@@ -34,19 +34,24 @@ class PlatformConfig:
     proxy: str = ""
 
     def wants_game(self, game_name: str) -> bool:
-        name = game_name.casefold()
-        if any(name == g.casefold() for g in self.exclude):
+        name = _norm(game_name)
+        if any(name == _norm(g) for g in self.exclude):
             return False
         if self.priority_only:
-            return any(name == g.casefold() for g in self.priority)
+            return any(name == _norm(g) for g in self.priority)
         return True
 
     def game_rank(self, game_name: str) -> int:
-        name = game_name.casefold()
+        name = _norm(game_name)
         for i, g in enumerate(self.priority):
-            if name == g.casefold():
+            if name == _norm(g):
                 return i
         return len(self.priority)
+
+
+def _norm(name: str) -> str:
+    """Game names match ignoring case and punctuation: 'THE FINALS' == 'The Finals'."""
+    return re.sub(r"[^a-z0-9]+", "", name.casefold())
 
 
 @dataclass

@@ -12,6 +12,7 @@ from logging.handlers import RotatingFileHandler
 
 from . import __version__
 from .config import Config, Store, load_config, mask_proxy
+from .games import GameSettings
 from .engine import Farmer, Notifier, Platform, claimable, rank_campaigns
 from .http import Http
 from .status import Status, serve
@@ -114,7 +115,14 @@ async def cmd_run(config: Config, which: str | None) -> int:
     server = None
     if config.status_port:
         server = await serve(status, config.status_port)
-    farmers = [Farmer(p, _pcfg(config, p), config, notifier, status) for p in platforms]
+    games = GameSettings(Store(config.data_dir))
+    status.games = games
+    for name in ("twitch", "kick"):
+        pc = getattr(config, name)
+        status.config_games[name] = {"mode": "only" if pc.priority_only else "all",
+                                     "priority": list(pc.priority), "exclude": list(pc.exclude)}
+    farmers = [Farmer(p, _pcfg(config, p), config, notifier, status, games) for p in platforms]
+    status.on_reselect.extend(f.request_reselect for f in farmers)
     for f in farmers:
         if hasattr(f.p, "set_token"):
             status.actions[f"kick_token:{f.p.account}"] = _token_action(f)
@@ -188,7 +196,7 @@ async def cmd_campaigns(config: Config, which: str | None, show_all: bool) -> in
             print(f"[{p.key}] failed: {exc}")
             await p.close()
             continue
-        pcfg = _pcfg(config, p)
+        pcfg = GameSettings(Store(config.data_dir)).apply(p.name, _pcfg(config, p))
         ranked = rank_campaigns(campaigns, pcfg)
         ranked_ids = {c.id: i for i, c in enumerate(ranked)}
         shown = campaigns if show_all else [c for c in campaigns if c.active()]

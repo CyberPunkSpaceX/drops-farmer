@@ -51,6 +51,7 @@ class Campaign:
     ends_at: datetime = FAR_FUTURE
     linked: bool = True
     link_url: str = ""
+    image: str = ""                  # game box art, for the web pages
     channels: list[str] = field(default_factory=list)   # empty = any channel in the game
     drops: list[Drop] = field(default_factory=list)
     raw: Any = None
@@ -191,6 +192,40 @@ def rank_campaigns(campaigns: list[Campaign], cfg: PlatformConfig,
     return sorted(picked, key=lambda c: (cfg.game_rank(c.game_name), c.ends_at, c.name))
 
 
+def inventory_rows(campaigns: list[Campaign], ranked: list[Campaign], cfg: PlatformConfig,
+                   at: datetime | None = None) -> list[dict[str, Any]]:
+    """Every current or upcoming campaign with per-drop progress, for the /inventory page."""
+    at = at or now()
+    order = {c.id: i for i, c in enumerate(ranked)}
+    rows = []
+    for c in campaigns:
+        if c.ends_at <= at:
+            continue
+        state = "active" if c.active(at) else "upcoming"
+        if state == "active" and all(d.claimed for d in c.drops):
+            state = "finished"
+        if c.id in order:
+            why = ""
+        elif state != "active":
+            why = state
+        elif not cfg.wants_game(c.game_name):
+            why = "game not picked"
+        elif not c.linked and not cfg.include_unlinked:
+            why = "account not linked"
+        else:
+            why = "nothing left to earn"
+        rows.append({
+            "id": c.id, "game": c.game_name, "name": c.name, "state": state, "image": c.image,
+            "linked": c.linked, "link_url": c.link_url, "rank": order.get(c.id), "skip_reason": why,
+            "starts": c.starts_at.isoformat(timespec="minutes") if c.starts_at.year > 1971 else "",
+            "ends": c.ends_at.isoformat(timespec="minutes") if c.ends_at.year < 9000 else "",
+            "drops": [{"name": d.name, "minutes": round(d.current_minutes, 1),
+                       "required": round(d.required_minutes, 1), "claimed": d.claimed,
+                       "claimable": d.claimable} for d in c.drops]})
+    rows.sort(key=lambda r: (r["rank"] if r["rank"] is not None else 10_000, r["state"] != "active", r["ends"] or "~"))
+    return rows
+
+
 def claimable(campaigns: list[Campaign]) -> list[tuple[Campaign, Drop]]:
     return [(c, d) for c in campaigns for d in c.drops if d.claimable and not d.claimed]
 
@@ -199,7 +234,7 @@ def claimable(campaigns: list[Campaign]) -> list[tuple[Campaign, Drop]]:
 
 class Farmer:
     def __init__(self, platform: Platform, cfg: PlatformConfig, config: Config,
-                 notifier: "Notifier | None" = None, status: Any = None):
+                 notifier: "Notifier | None" = None, status: Any = None, games: Any = None):
         self.p = platform
         self.status = status
         self.cfg = cfg
@@ -212,6 +247,26 @@ class Farmer:
         self.current: Channel | None = None
         self._warned_unlinked: set[str] = set()
         self.wake = asyncio.Event()   # set when new credentials arrive (e.g. from the login page)
+        self.games = games            # GameSettings from the /games page, or None
+        self.reselect = asyncio.Event()   # set when game picks change or "refresh now" is pressed
+
+    def pcfg(self) -> PlatformConfig:
+        """This account's settings with the /games page picks applied."""
+        return self.games.apply(self.p.name, self.cfg) if self.games is not None else self.cfg
+
+    def request_reselect(self) -> None:
+        self.reselect.set()
+
+    async def _nap(self, seconds: float) -> bool:
+        """Sleep until the timeout, a stop, or a reselect request. True if stopping."""
+        stop_task = asyncio.ensure_future(self.stop.wait())
+        re_task = asyncio.ensure_future(self.reselect.wait())
+        try:
+            await asyncio.wait({stop_task, re_task}, timeout=seconds, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            stop_task.cancel()
+            re_task.cancel()
+        return self.stop.is_set()
 
     # ----- helpers
     def _st(self, **fields: Any) -> None:
@@ -221,13 +276,15 @@ class Farmer:
     def _publish_campaigns(self) -> None:
         if self.status is None:
             return
+        cfg = self.pcfg()
         rows = []
-        for c in rank_campaigns(self.campaigns, self.cfg):
-            d = c.next_drop(skip_impossible=self.cfg.skip_impossible)
+        ranked = rank_campaigns(self.campaigns, cfg)
+        for c in ranked:
+            d = c.next_drop(skip_impossible=cfg.skip_impossible)
             rows.append({"game": c.game_name, "name": c.name,
                          "progress": f"{d.name}: {fmt_minutes(d.current_minutes)}/{fmt_minutes(d.required_minutes)}" if d else "-",
                          "ends": c.ends_at.strftime("%Y-%m-%d %H:%M UTC")})
-        self._st(campaigns=rows)
+        self._st(campaigns=rows, inventory=inventory_rows(self.campaigns, ranked, cfg))
 
     def _is_bad(self, login: str) -> bool:
         until = self.bad_channels.get(login.casefold())
@@ -245,7 +302,7 @@ class Farmer:
         self.campaigns = await self.p.fetch_campaigns()
         for c in self.campaigns:
             if c.active() and not c.linked and c.id not in self._warned_unlinked \
-                    and self.cfg.wants_game(c.game_name) and c.next_drop() is not None:
+                    and self.pcfg().wants_game(c.game_name) and c.next_drop() is not None:
                 self._warned_unlinked.add(c.id)
                 self.log.warning("Campaign '%s' (%s) needs a linked game account. Link it here "
                                  "or the loot goes straight to the void: %s",
@@ -352,15 +409,16 @@ class Farmer:
                     break
 
     async def _cycle(self) -> None:
+        self.reselect.clear()
         await self.refresh()
-        ranked = rank_campaigns(self.campaigns, self.cfg)
+        ranked = rank_campaigns(self.campaigns, self.pcfg())
         if not ranked:
             await self.p.stop_watching()
             self.current = None
             self._st(state="idle: nothing to mine", watching=None, error="")
             self.log.info("Nothing to mine right now. Napping %s like a cat on a server rack.",
                           fmt_minutes(self.config.idle_minutes))
-            await sleep_or_stop(self.config.idle_minutes * 60, self.stop)
+            await self._nap(self.config.idle_minutes * 60)
             return
         for campaign in ranked:
             channel = await self._pick_channel(campaign)
@@ -375,7 +433,7 @@ class Farmer:
         self._st(state="waiting: no eligible streamer live", watching=None, error="")
         self.log.info("Campaigns exist (%s) but every eligible streamer is offline. Checking "
                       "again in %s.", names, fmt_minutes(self.config.idle_minutes))
-        await sleep_or_stop(self.config.idle_minutes * 60, self.stop)
+        await self._nap(self.config.idle_minutes * 60)
 
     async def _pick_channel(self, campaign: Campaign) -> Channel | None:
         blacklist = {b.casefold() for b in self.cfg.channel_blacklist}
@@ -396,7 +454,7 @@ class Farmer:
         return None
 
     async def watch(self, campaign: Campaign, channel: Channel) -> None:
-        drop = campaign.next_drop(skip_impossible=self.cfg.skip_impossible)
+        drop = campaign.next_drop(skip_impossible=self.pcfg().skip_impossible)
         assert drop is not None
         if self.current is None or self.current.login != channel.login:
             if self.current is not None:
@@ -479,6 +537,9 @@ class Farmer:
                         await self._drop_channel(minutes=60)
                         return
 
+            if self.reselect.is_set():
+                self.log.info("Game picks changed (or a refresh was asked for). Re-choosing...")
+                return
             if t >= deadline:
                 return  # outer loop refreshes campaigns, claims, and maybe comes right back
 
