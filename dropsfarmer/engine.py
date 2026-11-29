@@ -120,6 +120,17 @@ class Platform(abc.ABC):
     on_login_prompt: Any = None
     # can login() finish without a terminal? (Twitch's device code can; Kick's paste prompt can't)
     headless_login: bool = False
+    account: str = "default"
+
+    @property
+    def key(self) -> str:
+        """Unique per account: 'twitch' for the default account, 'twitch:alt' for others."""
+        return self.name if self.account == "default" else f"{self.name}:{self.account}"
+
+    @property
+    def store_key(self) -> str:
+        # the default account keeps the original file names, so upgrades keep their logins
+        return self.name if self.account == "default" else f"{self.name}-{self.account}"
     probe_minutes: float = 5.0   # how often probe_progress() is called while watching
 
     @abc.abstractmethod
@@ -193,7 +204,7 @@ class Farmer:
         self.status = status
         self.cfg = cfg
         self.config = config
-        self.log = logging.getLogger(f"dropsfarmer.{platform.name}")
+        self.log = logging.getLogger(f"dropsfarmer.{platform.key}")
         self.notifier = notifier
         self.stop = asyncio.Event()
         self.campaigns: list[Campaign] = []
@@ -205,7 +216,7 @@ class Farmer:
     # ----- helpers
     def _st(self, **fields: Any) -> None:
         if self.status is not None:
-            self.status.set(self.p.name, **fields)
+            self.status.set(self.p.key, **fields)
 
     def _publish_campaigns(self) -> None:
         if self.status is None:
@@ -258,9 +269,9 @@ class Farmer:
                 self.log.info("🎁 CLAIMED '%s' from %s (%s). Another trinket for the hoard.",
                               drop.name, campaign.name, campaign.game_name)
                 if self.status is not None:
-                    self.status.claimed(self.p.name, drop.name, campaign.name, campaign.game_name)
+                    self.status.claimed(self.p.key, drop.name, campaign.name, campaign.game_name)
                 if self.notifier:
-                    await self.notifier.send(f"[{self.p.name}] Claimed **{drop.name}** "
+                    await self.notifier.send(f"[{self.p.key}] Claimed **{drop.name}** "
                                              f"({campaign.game_name} - {campaign.name})")
             else:
                 self.log.warning("Couldn't claim '%s' yet. Will try again later.", drop.name)

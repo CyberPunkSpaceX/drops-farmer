@@ -1,0 +1,62 @@
+# Optional VPN routes for Drops Farmer, using gluetun (https://github.com/qdm12/gluetun),
+# which speaks to the big paid VPN providers plus any WireGuard/OpenVPN server of your own.
+# Each "vpn-*" service exposes an HTTP proxy on :8888; point an account at it with
+#   proxy = "http://vpn-main:8888"
+# in your config (see deploy/config.accounts.example.toml).
+#
+# Deploy together with the main stack (and your custom config):
+#   DF_NODE=CP-DOCKER-SWARM-01 docker stack deploy --with-registry-auth \
+#     -c drops-farmer-stack.yml -c drops-farmer-config.yml -c drops-farmer-vpn.yml drops-farmer
+#
+# VPN credentials are swarm secrets mounted at gluetun's default secret paths, so they never
+# sit in this file or in the repo. Create them first, e.g.:
+#   docker secret create dropsfarmer_vpn_main_wg_key -     (paste the WireGuard private key, Enter, Ctrl+D)
+version: "3.8"
+
+services:
+  vpn-main:
+    image: qmcgaw/gluetun:v3.40.0
+    cap_add:
+      - NET_ADMIN
+    environment:
+      # ---- pick your provider (paid plans only; see README "VPN routing") ----
+      VPN_SERVICE_PROVIDER: mullvad
+      VPN_TYPE: wireguard
+      WIREGUARD_ADDRESSES: "10.64.0.2/32"     # from your provider's WireGuard config
+      SERVER_COUNTRIES: Canada
+      # ---- the bit the farmer uses ----
+      HTTPPROXY: "on"
+      HTTPPROXY_LISTENING_ADDRESS: ":8888"
+      TZ: UTC
+    secrets:
+      - source: dropsfarmer_vpn_main_wg_key
+        target: wireguard_private_key           # gluetun reads /run/secrets/wireguard_private_key
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+        delay: 30s
+
+  # A second route, OpenVPN-style provider with username/password:
+  # vpn-alt:
+  #   image: qmcgaw/gluetun:v3.40.0
+  #   cap_add: [NET_ADMIN]
+  #   environment:
+  #     VPN_SERVICE_PROVIDER: nordvpn
+  #     VPN_TYPE: openvpn
+  #     SERVER_COUNTRIES: Canada
+  #     HTTPPROXY: "on"
+  #     HTTPPROXY_LISTENING_ADDRESS: ":8888"
+  #   secrets:
+  #     - source: dropsfarmer_vpn_alt_user
+  #       target: openvpn_user
+  #     - source: dropsfarmer_vpn_alt_password
+  #       target: openvpn_password
+
+secrets:
+  dropsfarmer_vpn_main_wg_key:
+    external: true
+  # dropsfarmer_vpn_alt_user:
+  #   external: true
+  # dropsfarmer_vpn_alt_password:
+  #   external: true

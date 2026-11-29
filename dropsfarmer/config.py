@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import os
 import tomllib
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,11 @@ class PlatformConfig:
     skip_impossible: bool = True
     # Platform-specific extras (session tokens, GQL hash overrides...).
     extra: dict[str, Any] = field(default_factory=dict)
+    # Which of your accounts this is ("default" when you only have one).
+    account: str = "default"
+    # Route this account's traffic through a proxy, e.g. a VPN container's HTTP proxy
+    # ("http://vpn-main:8888") or SOCKS5 ("socks5h://host:1080"). Empty = general.proxy.
+    proxy: str = ""
 
     def wants_game(self, game_name: str) -> bool:
         name = game_name.casefold()
@@ -55,16 +61,50 @@ class Config:
     status_port: int = 0               # 0 = no status page
     twitch: PlatformConfig = field(default_factory=PlatformConfig)
     kick: PlatformConfig = field(default_factory=PlatformConfig)
+    # every account to farm, per platform; filled by load_config (one "default" if none listed)
+    accounts: dict[str, list[PlatformConfig]] = field(default_factory=dict)
+
+    def accounts_for(self, platform: str) -> list[PlatformConfig]:
+        return self.accounts.get(platform) or [getattr(self, platform)]
 
 
 _PLATFORM_KEYS = {"enabled", "priority", "priority_only", "exclude", "channel_blacklist",
-                  "include_unlinked", "skip_impossible"}
+                  "include_unlinked", "skip_impossible", "proxy"}
+ACCOUNT_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
 
 def _platform(raw: dict[str, Any]) -> PlatformConfig:
     known = {k: v for k, v in raw.items() if k in _PLATFORM_KEYS}
-    extra = {k: v for k, v in raw.items() if k not in _PLATFORM_KEYS}
+    extra = {k: v for k, v in raw.items() if k not in _PLATFORM_KEYS and k != "accounts"}
     return PlatformConfig(**known, extra=extra)
+
+
+def _accounts(platform: str, raw: dict[str, Any], base: PlatformConfig) -> list[PlatformConfig]:
+    """[[twitch.accounts]] entries inherit the platform's settings and may override any of them."""
+    entries = raw.get("accounts") or []
+    if not entries:
+        return [base]
+    out: list[PlatformConfig] = []
+    seen: set[str] = set()
+    for entry in entries:
+        name = str(entry.get("name", "")).strip().lower()
+        if not ACCOUNT_NAME.match(name):
+            raise ValueError(f"[[{platform}.accounts]] needs a name of lowercase letters, digits, "
+                             f"'-' or '_' (got {entry.get('name')!r})")
+        if name in seen:
+            raise ValueError(f"Two {platform} accounts are both called {name!r}")
+        seen.add(name)
+        known = {k: v for k, v in entry.items() if k in _PLATFORM_KEYS}
+        extra = {**base.extra, **{k: v for k, v in entry.items() if k not in _PLATFORM_KEYS and k != "name"}}
+        acct = replace(base, **known, extra=extra, account=name)
+        if acct.enabled:
+            out.append(acct)
+    return out
+
+
+def mask_proxy(proxy: str) -> str:
+    """Hide credentials in a proxy URL before it goes anywhere visible."""
+    return re.sub(r"//[^/@]*@", "//***@", proxy or "")
 
 
 def load_config(path: str | os.PathLike | None) -> Config:
@@ -82,6 +122,8 @@ def load_config(path: str | os.PathLike | None) -> Config:
     data_dir = Path(os.environ.get("DROPSFARMER_DATA_DIR") or general.get("data_dir", "data"))
     if not data_dir.is_absolute():
         data_dir = base / data_dir
+    twitch = _platform(raw.get("twitch", {}))
+    kick = _platform(raw.get("kick", {}))
     return Config(
         data_dir=data_dir,
         refresh_minutes=float(general.get("refresh_minutes", 15)),
@@ -91,8 +133,10 @@ def load_config(path: str | os.PathLike | None) -> Config:
         discord_webhook=str(general.get("discord_webhook", "")),
         proxy=str(general.get("proxy", "")),
         status_port=int(os.environ.get("DROPSFARMER_STATUS_PORT") or general.get("status_port", 0)),
-        twitch=_platform(raw.get("twitch", {})),
-        kick=_platform(raw.get("kick", {})),
+        twitch=twitch,
+        kick=kick,
+        accounts={"twitch": _accounts("twitch", raw.get("twitch", {}), twitch),
+                  "kick": _accounts("kick", raw.get("kick", {}), kick)},
     )
 
 
