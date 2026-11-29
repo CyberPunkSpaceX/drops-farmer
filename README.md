@@ -160,6 +160,65 @@ edit it, and mount it over `/app/config.toml` as a docker config.
 Nightly backup: `sudo sh deploy/install-backup.sh` installs a systemd timer (04:45 UTC) that runs
 `deploy/backup.sh`, which tars the data volume to `/mnt/gluster/backups/drops-farmer` and keeps 30 days.
 
+## Several accounts
+
+List them under the platform. Every account inherits the platform's settings and can
+override any of them:
+
+```toml
+[twitch]
+priority = ["Rust"]
+
+[[twitch.accounts]]
+name = "main"
+
+[[twitch.accounts]]
+name = "alt"
+priority = ["Marvel Rivals"]
+proxy = "http://vpn-main:8888"
+```
+
+Each account farms on its own (own channel, own progress, own claims) and logs in on its own
+card on the `/login` page. From a terminal: `python -m dropsfarmer login twitch --account alt`.
+No `accounts` list means one account called `default`, which keeps its existing login.
+Only farm accounts that are yours. More accounts means more automated watching, so the
+ToS warning above applies to each of them.
+
+## VPN routing
+
+Any account can send its traffic through a proxy with `proxy = "..."` (HTTP, HTTPS or
+`socks5h://`). Proxy credentials in the URL are masked on the status page. The easy way to get
+a VPN-backed proxy is [gluetun](https://github.com/qdm12/gluetun): `deploy/drops-farmer-vpn.yml`
+runs it as a `vpn-main` service next to the farmer, with an HTTP proxy on port 8888.
+
+**Use a paid VPN plan.** Free VPN tiers tend to log, sell, or throttle traffic, and they are
+not supported here. Gluetun covers the popular paid providers, including Mullvad, ProtonVPN
+(paid plans), NordVPN, Surfshark, ExpressVPN, Private Internet Access, Windscribe Pro, IVPN,
+AirVPN, CyberGhost, PureVPN, IPVanish and TorGuard. It also takes any WireGuard or OpenVPN server
+of your own (`VPN_SERVICE_PROVIDER: custom`). See gluetun's provider wiki for each one's settings.
+
+Setup on the swarm:
+
+1. Create the VPN credentials as swarm secrets (paste, Enter, Ctrl+D):
+   - WireGuard providers: `docker secret create dropsfarmer_vpn_main_wg_key -` (the private key)
+   - OpenVPN providers: `..._user` and `..._password` secrets (see the commented `vpn-alt` example)
+2. Edit `deploy/drops-farmer-vpn.yml`: provider, VPN type, country, WireGuard address.
+3. Write a `config.toml` with `proxy = "http://vpn-main:8888"` on the accounts that should use
+   it (see `deploy/config.accounts.example.toml`) and load it as a docker config:
+   `docker config create dropsfarmer_config_v1 config.toml`
+4. Deploy all three files:
+   ```bash
+   DF_CONFIG=dropsfarmer_config_v1 DF_NODE=CP-DOCKER-SWARM-01 docker stack deploy --with-registry-auth \
+     -c deploy/drops-farmer-stack.yml -c deploy/drops-farmer-config.yml \
+     -c deploy/drops-farmer-vpn.yml drops-farmer
+   ```
+
+Gluetun needs `NET_ADMIN` and the `/dev/net/tun` device. Recent Docker versions pass `cap_add`
+through to swarm services, but device mapping in swarm depends on your Docker version. If the
+`vpn-main` logs complain about TUN, run gluetun as a plain `docker run`/compose container on the
+farmer's node (with `--cap-add NET_ADMIN --device /dev/net/tun`) and point `proxy` at that host
+and port instead.
+
 ## When it breaks
 
 - **Twitch: "GQL hash ... is outdated".** Twitch rotated a persisted query. Find the

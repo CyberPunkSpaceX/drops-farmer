@@ -1,0 +1,18 @@
+# Optional: use your own config.toml (several accounts, priority games, VPN routes...)
+# instead of the one baked into the image. Swarm configs can't be edited, so give each
+# version a new name:
+#   docker config create dropsfarmer_config_v1 config.toml
+#   DF_CONFIG=dropsfarmer_config_v1 DF_NODE=CP-DOCKER-SWARM-01 docker stack deploy --with-registry-auth \
+#     -c drops-farmer-stack.yml -c drops-farmer-config.yml drops-farmer
+version: "3.8"
+
+services:
+  farmer:
+    configs:
+      - source: dropsfarmer_config
+        target: /app/config.toml
+
+configs:
+  dropsfarmer_config:
+    external: true
+    name: ${DF_CONFIG}

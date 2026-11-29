@@ -11,7 +11,7 @@ import sys
 from logging.handlers import RotatingFileHandler
 
 from . import __version__
-from .config import Config, Store, load_config
+from .config import Config, Store, load_config, mask_proxy
 from .engine import Farmer, Notifier, Platform, claimable, rank_campaigns
 from .http import Http
 from .status import Status, serve
@@ -30,17 +30,18 @@ BANNER = r"""
 class ColorFormatter(logging.Formatter):
     COLORS = {"DEBUG": "\033[90m", "INFO": "\033[0m", "WARNING": "\033[33m",
               "ERROR": "\033[31m", "CRITICAL": "\033[41m"}
-    TAGS = {"twitch": "\033[35m[twitch]\033[0m", "kick": "\033[32m[kick]\033[0m"}
 
     def __init__(self, color: bool):
         super().__init__("%(asctime)s %(message)s", datefmt="%H:%M:%S")
         self.color = color
 
     def format(self, record: logging.LogRecord) -> str:
-        platform = record.name.split(".")[1] if record.name.count(".") >= 1 else ""
-        tag = f"[{platform}]" if platform in ("twitch", "kick") else ""
+        key = record.name.split(".")[1] if record.name.count(".") >= 1 else ""
+        platform = key.split(":")[0]
+        tag = f"[{key}]" if platform in ("twitch", "kick") else ""
         if self.color and tag:
-            tag = self.TAGS[platform]
+            color = "\033[35m" if platform == "twitch" else "\033[32m"
+            tag = f"{color}[{key}]\033[0m"
         msg = super().format(record)
         if tag:
             head, _, rest = msg.partition(" ")
@@ -70,26 +71,33 @@ def setup_logging(config: Config, verbose: bool) -> None:
         pass
 
 
-def make_platforms(config: Config, which: str | None) -> list[Platform]:
+def make_platforms(config: Config, which: str | None, account: str | None = None) -> list[Platform]:
     store = Store(config.data_dir)
     out: list[Platform] = []
-    if which in (None, "twitch") and (config.twitch.enabled or which == "twitch"):
-        from .twitch import TwitchPlatform
-        out.append(TwitchPlatform(config.twitch, config, store))
-    if which in (None, "kick") and (config.kick.enabled or which == "kick"):
-        from .kick import KickPlatform
-        out.append(KickPlatform(config.kick, config, store))
+    for name in ("twitch", "kick"):
+        if which not in (None, name):
+            continue
+        if not (getattr(config, name).enabled or which == name):
+            continue
+        if name == "twitch":
+            from .twitch import TwitchPlatform as cls
+        else:
+            from .kick import KickPlatform as cls  # type: ignore[assignment]
+        for acct in config.accounts_for(name):
+            if account and acct.account != account:
+                continue
+            out.append(cls(acct, config, store))
     return out
 
 
 def _pcfg(config: Config, p: Platform):
-    return config.twitch if p.name == "twitch" else config.kick
+    return p.cfg  # type: ignore[attr-defined]
 
 
 def _token_action(farmer: Farmer):
     async def action(data: dict) -> str:
         account = await farmer.p.set_token(str(data.get("token", "")))  # type: ignore[attr-defined]
-        logging.getLogger(f"dropsfarmer.{farmer.p.name}").info("New login received from the login page: %s", account)
+        logging.getLogger(f"dropsfarmer.{farmer.p.key}").info("New login received from the login page: %s", account)
         farmer.wake.set()   # stop napping, log in now
         return account
     return action
@@ -109,7 +117,10 @@ async def cmd_run(config: Config, which: str | None) -> int:
     farmers = [Farmer(p, _pcfg(config, p), config, notifier, status) for p in platforms]
     for f in farmers:
         if hasattr(f.p, "set_token"):
-            status.actions["kick_token"] = _token_action(f)
+            status.actions[f"kick_token:{f.p.account}"] = _token_action(f)
+        if config.status_port:
+            status.set(f.p.key, platform=f.p.name, account_name=f.p.account,
+                       proxy=mask_proxy(getattr(f.p, "proxy", "")))
     interactive = sys.stdin.isatty()
     if interactive:
         # log in one at a time so terminal prompts don't trample each other
@@ -119,7 +130,7 @@ async def cmd_run(config: Config, which: str | None) -> int:
                 await m.p.login(interactive=True)
                 ready.append(m)
             except Exception as exc:
-                logging.getLogger("dropsfarmer").error("%s login failed: %s", m.p.name, exc)
+                logging.getLogger("dropsfarmer").error("%s login failed: %s", m.p.key, exc)
                 await m.p.close()
         farmers = ready
         if not farmers:
@@ -142,7 +153,7 @@ async def cmd_run(config: Config, which: str | None) -> int:
         results = await asyncio.gather(*(m.run(interactive=False) for m in farmers), return_exceptions=True)
         for m, r in zip(farmers, results):
             if isinstance(r, Exception):
-                logging.getLogger("dropsfarmer").error("%s farmer died: %s", m.p.name, r)
+                logging.getLogger("dropsfarmer").error("%s farmer died: %s", m.p.key, r)
     finally:
         await hook_http.close()
         if server is not None:
@@ -150,20 +161,20 @@ async def cmd_run(config: Config, which: str | None) -> int:
     return 0
 
 
-async def cmd_login(config: Config, which: str) -> int:
-    for p in make_platforms(config, which):
+async def cmd_login(config: Config, which: str, account: str | None = None) -> int:
+    for p in make_platforms(config, which, account):
         try:
             name = await p.login(interactive=True)
-            print(f"{p.name}: logged in as {name}")
+            print(f"{p.key}: logged in as {name}")
         finally:
             await p.close()
     return 0
 
 
-async def cmd_logout(config: Config, which: str) -> int:
-    for p in make_platforms(config, which):
+async def cmd_logout(config: Config, which: str, account: str | None = None) -> int:
+    for p in make_platforms(config, which, account):
         p.logout()  # type: ignore[attr-defined]
-        print(f"{p.name}: saved login deleted.")
+        print(f"{p.key}: saved login deleted.")
         await p.close()
     return 0
 
@@ -174,7 +185,7 @@ async def cmd_campaigns(config: Config, which: str | None, show_all: bool) -> in
             await p.login(interactive=False)
             campaigns = await p.fetch_campaigns()
         except Exception as exc:
-            print(f"[{p.name}] failed: {exc}")
+            print(f"[{p.key}] failed: {exc}")
             await p.close()
             continue
         pcfg = _pcfg(config, p)
@@ -182,7 +193,7 @@ async def cmd_campaigns(config: Config, which: str | None, show_all: bool) -> in
         ranked_ids = {c.id: i for i, c in enumerate(ranked)}
         shown = campaigns if show_all else [c for c in campaigns if c.active()]
         shown.sort(key=lambda c: (ranked_ids.get(c.id, 10_000), c.ends_at))
-        print(f"\n=== {p.name.upper()} : {len(shown)} campaign(s) ===")
+        print(f"\n=== {p.key.upper()} : {len(shown)} campaign(s) ===")
         for c in shown:
             mark = f"#{ranked_ids[c.id] + 1}" if c.id in ranked_ids else "  -"
             left = (c.ends_at - now()).total_seconds() / 60
@@ -204,9 +215,9 @@ async def cmd_claim(config: Config, which: str | None) -> int:
             m.campaigns = await p.fetch_campaigns()
             pending = claimable(m.campaigns)
             n = await m.claim_all()
-            print(f"[{p.name}] claimed {n} of {len(pending)} ready drop(s).")
+            print(f"[{p.key}] claimed {n} of {len(pending)} ready drop(s).")
         except Exception as exc:
-            print(f"[{p.name}] failed: {exc}")
+            print(f"[{p.key}] failed: {exc}")
         finally:
             await p.close()
     return 0
@@ -221,8 +232,10 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("platform", nargs="?", choices=["twitch", "kick"], help="only this platform")
     li = sub.add_parser("login", help="log in and save the token")
     li.add_argument("platform", choices=["twitch", "kick"])
+    li.add_argument("--account", help="only this account (name from [[<platform>.accounts]])")
     lo = sub.add_parser("logout", help="forget a saved login")
     lo.add_argument("platform", choices=["twitch", "kick"])
+    lo.add_argument("--account", help="only this account")
     c = sub.add_parser("campaigns", help="list campaigns, progress and what would be mined")
     c.add_argument("platform", nargs="?", choices=["twitch", "kick"])
     c.add_argument("--all", action="store_true", help="include upcoming campaigns")
@@ -243,8 +256,8 @@ def main(argv: list[str] | None = None) -> int:
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())  # curl_cffi needs it
     coro = {
         "run": lambda: cmd_run(config, getattr(args, "platform", None)),
-        "login": lambda: cmd_login(config, args.platform),
-        "logout": lambda: cmd_logout(config, args.platform),
+        "login": lambda: cmd_login(config, args.platform, args.account),
+        "logout": lambda: cmd_logout(config, args.platform, args.account),
         "campaigns": lambda: cmd_campaigns(config, args.platform, args.all),
         "claim": lambda: cmd_claim(config, args.platform),
     }[cmd]

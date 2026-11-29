@@ -70,13 +70,15 @@ class KickPlatform(Platform):
         self.cfg = cfg
         self.config = config
         self.store = store
-        self.http = Http(impersonate=IMPERSONATE, headers=BROWSER_HEADERS, proxy=config.proxy)
+        self.account = cfg.account
+        self.proxy = cfg.proxy or config.proxy
+        self.http = Http(impersonate=IMPERSONATE, headers=BROWSER_HEADERS, proxy=self.proxy)
         token = cfg.extra.get("session_token", "")
         # a token saved from the login page wins over an optional docker secret file
         if not token:
-            token = store.load("kick").get("session_token", "")
+            token = store.load(self.store_key).get("session_token", "")
         token_file = cfg.extra.get("session_token_file", "")
-        if not token and token_file and Path(token_file).exists():
+        if not token and token_file and self.account == "default" and Path(token_file).exists():
             token = Path(token_file).read_text("utf-8").strip()
             if token.lower() == "none":
                 token = ""
@@ -90,9 +92,9 @@ class KickPlatform(Platform):
             except OSError as exc:
                 log.warning("Couldn't read Kick cookies file %s: %s", p, exc)
         if not token:
-            token = store.load("kick").get("session_token", "")
+            token = store.load(self.store_key).get("session_token", "")
         self.token = clean_token(token)
-        self.username = store.load("kick").get("username", "")
+        self.username = store.load(self.store_key).get("username", "")
         # watching state
         self._ws: Any = None
         self._ws_ctx: Any = None
@@ -122,7 +124,7 @@ class KickPlatform(Platform):
             return True
         data = parse_json(resp) or {}
         self.username = data.get("username") or dig(data, "user", "username", default="") or self.username
-        self.store.save("kick", {"session_token": self.token, "username": self.username})
+        self.store.save(self.store_key, {"session_token": self.token, "username": self.username})
         return True
 
     async def login(self, interactive: bool = True) -> str:
@@ -143,7 +145,7 @@ class KickPlatform(Platform):
             token = await asyncio.to_thread(input, "Paste session_token: ")
             self.token = clean_token(token)
             if await self._validate():
-                self.store.save("kick", {"session_token": self.token, "username": self.username})
+                self.store.save(self.store_key, {"session_token": self.token, "username": self.username})
                 return self.username or "(kick account)"
             print("That token didn't work. Expired or mis-copied. Try again (Ctrl+C to give up).")
 
@@ -157,11 +159,11 @@ class KickPlatform(Platform):
         if not await self._validate():
             self.token = old
             raise LoginRequired("Kick rejected that token (expired, or copied from a logged-out browser).")
-        self.store.save("kick", {"session_token": self.token, "username": self.username})
+        self.store.save(self.store_key, {"session_token": self.token, "username": self.username})
         return self.username or "(kick account)"
 
     def logout(self) -> None:
-        self.store.delete("kick")
+        self.store.delete(self.store_key)
 
     # ------------------------------------------------------------------ campaigns
     async def fetch_campaigns(self) -> list[Campaign]:
@@ -256,7 +258,8 @@ class KickPlatform(Platform):
         assert self._channel is not None
         token = await self._viewer_token()
         self._ws = await self.http.session.ws_connect(f"{WS_URL}?token={urllib.parse.quote(token)}",
-                                                      headers=BROWSER_HEADERS, impersonate=IMPERSONATE)
+                                                      headers=BROWSER_HEADERS, impersonate=IMPERSONATE,
+                                                      proxy=self.proxy or None)
         self._reader = asyncio.create_task(self._read_loop(self._ws))
         await self._handshake()
         self._last_track = 0.0
