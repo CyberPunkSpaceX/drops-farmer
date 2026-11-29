@@ -31,6 +31,7 @@ services:
 
 volumes:
   dropsfarmer_data:
+    name: dropsfarmer_data          # no stack prefix, so backup.sh and the docs can find it
     driver: local
 
 secrets:
