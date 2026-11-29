@@ -115,7 +115,7 @@ function show(e, ok, text){ e.className = ok ? 'ok' : 'err'; e.textContent = tex
 function bookmarklet(acct){
   return "javascript:(()=>{if(location.hostname.indexOf('kick.com')<0){alert('Open kick.com and log in first, then click this bookmark.');return}"
     + "var m=document.cookie.match(/(?:^|;\\s*)session_token=([^;]+)/);"
-    + "if(!m){alert('Kick is hiding its login cookie from bookmarks. Use the paste box on the Drops Farmer login page instead.');return}"
+    + "if(!m){window.open('" + location.origin + "/login#acct=" + encodeURIComponent(acct) + "&nocookie=1','_blank');return}"
     + "window.open('" + location.origin + "/login#acct=" + encodeURIComponent(acct) + "&kick='+encodeURIComponent(decodeURIComponent(m[1])),'_blank')})()";
 }
 
@@ -147,6 +147,9 @@ function card(key, p){
     sec.append(box, el('p', {class: 'muted', text: 'The farmer asks Twitch for a code whenever this account has no valid login.'}));
   } else {
     const a = el('a', {class: 'bm', text: 'Send Kick login' + (acct === 'default' ? '' : ' (' + acct + ')')}); a.href = bookmarklet(acct);
+    // Clicking it here does nothing useful: it has to be bookmarked, then clicked while on kick.com
+    a.onclick = (ev) => { ev.preventDefault(); show(document.getElementById('kick-result-' + acct), false,
+      "Don't click it here. Drag it onto your bookmarks bar (Firefox: Ctrl+Shift+B shows the bar, or right-click the button > Bookmark Link), then click the bookmark while you're on kick.com."); };
     const ta = el('textarea', {id: 'kick-token-' + acct, placeholder: 'session_token value', autocomplete: 'off', spellcheck: 'false'});
     const btn = el('button', {text: 'Save Kick login'}); btn.onclick = () => { const t = ta.value.trim(); if (t) sendKick(acct, t); };
     sec.append(
@@ -154,8 +157,8 @@ function card(key, p){
         el('li', {html: 'Go to <a href="https://kick.com" target="_blank" rel="noopener">kick.com</a> and log in as this account.'}),
         el('li', {html: 'While on kick.com, click the bookmark. A new tab opens here and says &quot;Logged in as ...&quot;.'})),
       el('p', {id: 'kick-result-' + acct, class: 'muted'}),
-      el('details', {}, el('summary', {text: "Bookmark didn't work? Paste the token instead"}),
-        el('p', {class: 'muted', html: 'On kick.com press F12 → Application → Cookies → https://kick.com, copy the value of <code>session_token</code>, paste it here.'}),
+      el('details', {id: 'kick-paste-' + acct}, el('summary', {text: "Bookmark didn't work? Paste the token instead"}),
+        el('p', {class: 'muted', html: 'On kick.com press F12, then open <b>Storage</b> (Firefox) or <b>Application</b> (Chrome/Edge) → Cookies → https://kick.com. Copy the value of <code>session_token</code> and paste it here.'}),
         ta, el('p', {}, btn)));
   }
   return sec;
@@ -184,6 +187,14 @@ if (location.hash.includes('kick=')) {
   const q = new URLSearchParams(location.hash.slice(1));
   history.replaceState(null, '', location.pathname);   // don't leave the token in the address bar
   refresh().then(() => sendKick(q.get('acct') || 'default', q.get('kick') || ''));
+} else if (location.hash.includes('nocookie=')) {
+  const acct = new URLSearchParams(location.hash.slice(1)).get('acct') || 'default';
+  history.replaceState(null, '', location.pathname);
+  refresh().then(() => {
+    const d = document.getElementById('kick-paste-' + acct); if (d) d.open = true;
+    show(document.getElementById('kick-result-' + acct) || document.getElementById('global-result'), false,
+      "Kick doesn't let bookmarks read its login cookie in this browser. Use the paste box below instead (takes 30 seconds).");
+  });
 } else { refresh(); }
 setInterval(refresh, 4000);
 """
