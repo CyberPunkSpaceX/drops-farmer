@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import Config, PlatformConfig, Store
-from .engine import Campaign, Channel, Drop, Platform, shuffle_top
+from .engine import Campaign, Channel, Drop, LoginRequired, Platform, shuffle_top
 from .http import Http, HttpError, parse_json
 from .util import dig, parse_time
 
@@ -40,8 +40,6 @@ BROWSER_HEADERS = {
 }
 
 
-class LoginRequired(Exception):
-    pass
 
 
 def load_session_token_from_cookies(path: str | Path) -> str:
@@ -74,9 +72,14 @@ class KickPlatform(Platform):
         self.store = store
         self.http = Http(impersonate=IMPERSONATE, headers=BROWSER_HEADERS, proxy=config.proxy)
         token = cfg.extra.get("session_token", "")
+        # a token saved from the login page wins over an optional docker secret file
+        if not token:
+            token = store.load("kick").get("session_token", "")
         token_file = cfg.extra.get("session_token_file", "")
         if not token and token_file and Path(token_file).exists():
             token = Path(token_file).read_text("utf-8").strip()
+            if token.lower() == "none":
+                token = ""
         cookies_file = cfg.extra.get("cookies_file", "")
         if not token and cookies_file:
             p = Path(cookies_file)
@@ -126,9 +129,8 @@ class KickPlatform(Platform):
         if await self._validate():
             return self.username or "(kick account)"
         if not interactive or not sys.stdin.isatty():
-            raise LoginRequired("Kick login required: no valid session_token. Run "
-                                "`python -m dropsfarmer login kick`, or in Docker put the token in the "
-                                "dropsfarmer_kick_session_token secret and restart the service.")
+            raise LoginRequired("Kick login required. Open the status page's Log in page "
+                                "(/login), or run `python -m dropsfarmer login kick`.")
         print("\n" + "=" * 64)
         print("  KICK LOGIN")
         print("  Kick has no app login, so we need your browser's session cookie:")
@@ -144,6 +146,19 @@ class KickPlatform(Platform):
                 self.store.save("kick", {"session_token": self.token, "username": self.username})
                 return self.username or "(kick account)"
             print("That token didn't work. Expired or mis-copied. Try again (Ctrl+C to give up).")
+
+    async def set_token(self, token: str) -> str:
+        """Accept a session_token handed over by the login page. Returns the account name."""
+        token = clean_token(token)
+        if len(token) < 20 or any(c.isspace() for c in token):
+            raise LoginRequired("That doesn't look like a Kick session_token.")
+        old = self.token
+        self.token = token
+        if not await self._validate():
+            self.token = old
+            raise LoginRequired("Kick rejected that token (expired, or copied from a logged-out browser).")
+        self.store.save("kick", {"session_token": self.token, "username": self.username})
+        return self.username or "(kick account)"
 
     def logout(self) -> None:
         self.store.delete("kick")

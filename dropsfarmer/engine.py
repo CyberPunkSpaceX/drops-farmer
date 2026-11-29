@@ -107,6 +107,10 @@ class Channel:
 
 # --------------------------------------------------------------------------- platform API
 
+class LoginRequired(Exception):
+    """Raised by a platform when it has no (valid) login. The farmer goes back to logging in."""
+
+
 class Platform(abc.ABC):
     """Everything the engine needs from a streaming site."""
 
@@ -114,6 +118,8 @@ class Platform(abc.ABC):
     heartbeat_seconds: float = 20.0
     # set by the farmer; platforms call it to show a login prompt (or None to clear it)
     on_login_prompt: Any = None
+    # can login() finish without a terminal? (Twitch's device code can; Kick's paste prompt can't)
+    headless_login: bool = False
     probe_minutes: float = 5.0   # how often probe_progress() is called while watching
 
     @abc.abstractmethod
@@ -194,6 +200,7 @@ class Farmer:
         self.bad_channels: dict[str, float] = {}   # login -> monotonic time it's banned until
         self.current: Channel | None = None
         self._warned_unlinked: set[str] = set()
+        self.wake = asyncio.Event()   # set when new credentials arrive (e.g. from the login page)
 
     # ----- helpers
     def _st(self, **fields: Any) -> None:
@@ -260,42 +267,78 @@ class Farmer:
         return count
 
     # ----- main loop
+    async def _wait_for_credentials(self, seconds: float) -> bool:
+        """Nap until new credentials arrive, the timeout passes, or we're told to stop.
+        Returns True if stopping."""
+        self.wake.clear()
+        stop_task = asyncio.ensure_future(self.stop.wait())
+        wake_task = asyncio.ensure_future(self.wake.wait())
+        try:
+            await asyncio.wait({stop_task, wake_task}, timeout=seconds,
+                               return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            stop_task.cancel()
+            wake_task.cancel()
+        return self.stop.is_set()
+
+    async def _login(self, interactive: bool) -> str | None:
+        while not self.stop.is_set():
+            self._st(state="logging in")
+            login = asyncio.ensure_future(self.p.login(interactive=interactive or self.p.headless_login))
+            stopper = asyncio.ensure_future(self.stop.wait())
+            try:
+                await asyncio.wait({login, stopper}, return_when=asyncio.FIRST_COMPLETED)
+                if not login.done():   # stopping in the middle of a login (e.g. waiting on a Twitch code)
+                    login.cancel()
+                    return None
+                stopper.cancel()
+                return login.result()
+            except asyncio.CancelledError:
+                login.cancel()
+                raise
+            except Exception as exc:
+                stopper.cancel()
+                self.log.error("Login failed: %s (retrying in 10 minutes, or as soon as you log "
+                               "in on the status page)", exc)
+                self._st(state="needs login", error=str(exc))
+                if await self._wait_for_credentials(600):
+                    return None
+        return None
+
     async def run(self, interactive: bool = False) -> None:
         if self.status is not None:
             self.p.on_login_prompt = lambda prompt: self._st(login=prompt)
-        while not self.stop.is_set():
-            self._st(state="logging in")
-            try:
-                account = await self.p.login(interactive=interactive)
-                break
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                self.log.error("Login failed: %s (retrying in 10 minutes)", exc)
-                self._st(state="login failed", error=str(exc))
-                if await sleep_or_stop(600, self.stop):
-                    await self.p.close()
-                    return
-        else:
-            await self.p.close()
-            return
-        self.log.info("Logged in as %s. Let the grind begin.", account)
-        self._st(state="running", account=account, login=None, error="")
         try:
             while not self.stop.is_set():
-                try:
-                    await self._cycle()
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    self.log.exception("Cycle crashed (%s). Rising from the grave in 60s.", exc)
-                    self._st(state="error, retrying", error=str(exc), watching=None)
-                    await self.p.stop_watching()
-                    self.current = None
-                    if await sleep_or_stop(60, self.stop):
-                        break
+                account = await self._login(interactive)
+                if account is None:
+                    return
+                self.log.info("Logged in as %s. Let the grind begin.", account)
+                self._st(state="running", account=account, login=None, error="")
+                await self._mine()
         finally:
             await self.p.close()
+
+    async def _mine(self) -> None:
+        """Mine until stopped, or until the platform says our login died."""
+        while not self.stop.is_set():
+            try:
+                await self._cycle()
+            except asyncio.CancelledError:
+                raise
+            except LoginRequired as exc:
+                self.log.error("Login expired: %s", exc)
+                await self.p.stop_watching()
+                self.current = None
+                self._st(state="needs login", error=str(exc), watching=None, account="")
+                return
+            except Exception as exc:
+                self.log.exception("Cycle crashed (%s). Rising from the grave in 60s.", exc)
+                self._st(state="error, retrying", error=str(exc), watching=None)
+                await self.p.stop_watching()
+                self.current = None
+                if await sleep_or_stop(60, self.stop):
+                    break
 
     async def _cycle(self) -> None:
         await self.refresh()

@@ -19,7 +19,7 @@ import webbrowser
 from typing import Any
 
 from .config import Config, PlatformConfig, Store
-from .engine import Campaign, Channel, Drop, Platform, shuffle_top
+from .engine import Campaign, Channel, Drop, LoginRequired, Platform, shuffle_top
 from .http import Http, HttpError, parse_json
 from .util import chunked, dig, deep_merge, now, parse_time, slugify
 
@@ -69,8 +69,6 @@ class GQLError(Exception):
     pass
 
 
-class LoginRequired(Exception):
-    pass
 
 
 def _merge_vars(base: dict, extra: dict) -> dict:
@@ -87,6 +85,7 @@ class TwitchPlatform(Platform):
     name = "twitch"
     heartbeat_seconds = 20.0
     probe_minutes = 1.0
+    headless_login = True   # device-code login only needs a browser somewhere, not a terminal
 
     def __init__(self, cfg: PlatformConfig, config: Config, store: Store):
         self.cfg = cfg
@@ -207,7 +206,14 @@ class TwitchPlatform(Platform):
         single = isinstance(ops, dict)
         payload = ops
         for attempt in range(3):
-            data = await self.http.post_json(GQL_URL, json=payload, headers=self._auth_headers())
+            try:
+                data = await self.http.post_json(GQL_URL, json=payload, headers=self._auth_headers())
+            except HttpError as exc:
+                if exc.status == 401:
+                    self.access_token = ""
+                    self._save()
+                    raise LoginRequired("Twitch logged us out (token expired or revoked).") from exc
+                raise
             responses = [data] if single else data
             if not isinstance(responses, list):
                 raise GQLError(f"Unexpected GQL response: {str(data)[:200]}")

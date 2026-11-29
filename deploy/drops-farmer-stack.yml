@@ -1,6 +1,6 @@
 # Drops Farmer on Docker Swarm.
 # Deploy:  DF_NODE=<node hostname> docker stack deploy --with-registry-auth -c drops-farmer-stack.yml drops-farmer
-# Needs the external secret `dropsfarmer_kick_session_token` (see README "Docker Swarm").
+# Log in afterwards on the status page: http://<node>:8092/login
 version: "3.8"
 
 services:
@@ -8,8 +8,6 @@ services:
     image: ghcr.io/cyberpunkspacex/drops-farmer:latest
     volumes:
       - dropsfarmer_data:/data          # tokens + logs. Local volume, so the service is pinned.
-    secrets:
-      - dropsfarmer_kick_session_token
     ports:
       - target: 8089
         published: 8092               # 8089 is taken on the swarm (LSE portal, host mode)
@@ -33,7 +31,3 @@ volumes:
   dropsfarmer_data:
     name: dropsfarmer_data          # no stack prefix, so backup.sh and the docs can find it
     driver: local
-
-secrets:
-  dropsfarmer_kick_session_token:
-    external: true

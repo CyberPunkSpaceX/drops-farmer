@@ -79,7 +79,8 @@ will happily let you earn drops that go nowhere. The farmer skips unlinked campa
 by default and logs the link URL.
 
 ### Kick login
-Kick has no app-style login, so you hand over a browser cookie:
+Kick has no app-style login, so you hand over a browser cookie. (Running in Docker? Use the
+status page's `/login` instead; see *Docker / Docker Swarm*.)
 
 1. Log in at https://kick.com.
 2. Open DevTools (F12) > **Application** (Chrome) or **Storage** (Firefox) > **Cookies** > `https://kick.com`.
@@ -137,27 +138,21 @@ rule: never Gluster), so the stack pins the service to one node via `DF_NODE`.
 First deploy:
 
 ```bash
-# 1. Kick token as a swarm secret. Paste the token, press Enter, then Ctrl+D.
-#    (No Kick? Paste the word "none". The Kick side will just complain and nap.)
-docker secret create dropsfarmer_kick_session_token -
-
-# 2. Deploy, pinned to the node that owns the volume
 DF_NODE=CP-DOCKER-SWARM-01 docker stack deploy --with-registry-auth \
   -c deploy/drops-farmer-stack.yml drops-farmer
-
-# 3. Twitch login: open the status page (http://<node>:8092/) or the logs,
-#    go to twitch.tv/activate and type the code shown there. Done once; the token is saved.
-docker service logs -f drops-farmer_farmer
 ```
 
-New Kick token later (they expire): create a new secret, then swap it in:
+Then open **`http://<node>:8092/login`** (or the proxied URL) and log in:
 
-```bash
-docker secret create dropsfarmer_kick_session_token_v2 -
-docker service update --secret-rm dropsfarmer_kick_session_token \
-  --secret-add source=dropsfarmer_kick_session_token_v2,target=dropsfarmer_kick_session_token \
-  drops-farmer_farmer
-```
+- **Twitch**: the page shows a code. Open twitch.tv/activate, type it, done.
+- **Kick**: drag the **Send Kick login** button to your bookmarks bar once. Log in on kick.com,
+  then click that bookmark while you're on kick.com. It hands the `session_token` cookie to the
+  farmer. If Kick ever hides that cookie from bookmarks, paste it into the box on the same page.
+
+Logins are saved in the `/data` volume. When one expires, the status page says "needs login";
+repeat the step above. The login page accepts new logins from anyone who can reach it, so keep it
+behind a LAN/VPN-only access list. (A docker secret mounted at
+`/run/secrets/dropsfarmer_kick_session_token` still works as a fallback for Kick.)
 
 To change settings (priority games, Discord webhook...), copy `deploy/config.docker.toml`,
 edit it, and mount it over `/app/config.toml` as a docker config.
