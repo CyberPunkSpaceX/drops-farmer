@@ -332,7 +332,7 @@ def test_login_page_kick_token_post():
 
     async def go():
         st = Status()
-        st.actions["kick_token"] = action
+        st.actions["kick_token:default"] = action
         server = await serve(st, 0, "127.0.0.1")
         port = server.sockets[0].getsockname()[1]
         good = _json.dumps({"token": "123|abc"}).encode()
@@ -450,3 +450,77 @@ def test_twitch_drops_token_from_other_client(monkeypatch):
 
     monkeypatch.setattr(p.http, "request", fake_request)
     assert asyncio.run(p._validate()) is False and p.access_token == ""
+
+
+def test_accounts_config_inherit_and_override(tmp_path):
+    from dropsfarmer.cli import make_platforms
+    from dropsfarmer.config import mask_proxy
+    cfgfile = tmp_path / "c.toml"
+    cfgfile.write_text('''
+[general]
+data_dir = "d"
+proxy = "http://office:3128"
+[twitch]
+priority = ["Rust"]
+[[twitch.accounts]]
+name = "main"
+[[twitch.accounts]]
+name = "alt"
+priority = ["Apex"]
+proxy = "http://user:secret@vpn-main:8888"
+[[twitch.accounts]]
+name = "off"
+enabled = false
+[kick]
+enabled = true
+''')
+    cfg = load_config(cfgfile)
+    tw = cfg.accounts_for("twitch")
+    assert [a.account for a in tw] == ["main", "alt"]
+    assert tw[0].priority == ["Rust"] and tw[1].priority == ["Apex"]
+    assert [a.account for a in cfg.accounts_for("kick")] == ["default"]
+    ps = make_platforms(cfg, None)
+    assert [p.key for p in ps] == ["twitch:main", "twitch:alt", "kick"]
+    assert [p.store_key for p in ps] == ["twitch-main", "twitch-alt", "kick"]
+    assert ps[0].proxy == "http://office:3128" and ps[1].proxy.endswith("@vpn-main:8888")
+    assert mask_proxy(ps[1].proxy) == "http://***@vpn-main:8888"
+    only_alt = make_platforms(cfg, "twitch", "alt")
+    assert [p.key for p in only_alt] == ["twitch:alt"]
+
+
+def test_accounts_config_rejects_bad_names(tmp_path):
+    f = tmp_path / "c.toml"
+    f.write_text('[[kick.accounts]]\nname = "Bad Name!"\n')
+    with pytest.raises(ValueError):
+        load_config(f)
+    f.write_text('[[kick.accounts]]\nname = "a"\n[[kick.accounts]]\nname = "a"\n')
+    with pytest.raises(ValueError):
+        load_config(f)
+
+
+def test_login_post_routes_to_the_right_account():
+    from dropsfarmer.status import Status, serve
+    seen = []
+
+    def mk(name):
+        async def action(data):
+            seen.append((name, data["token"]))
+            return name
+        return action
+
+    async def go():
+        st = Status()
+        st.actions["kick_token:default"] = mk("default")
+        st.actions["kick_token:alt"] = mk("alt")
+        server = await serve(st, 0, "127.0.0.1")
+        port = server.sockets[0].getsockname()[1]
+        h = {"X-Requested-With": "dropsfarmer"}
+        a = await _http(port, "POST", "/api/login/kick/alt", b'{"token":"t1"}', h)
+        b = await _http(port, "POST", "/api/login/kick", b'{"token":"t2"}', h)
+        c = await _http(port, "POST", "/api/login/kick/nobody", b'{"token":"t3"}', h)
+        server.close()
+        return a, b, c
+
+    a, b, c = asyncio.run(go())
+    assert a[0] == 200 and b[0] == 200 and c[0] == 404
+    assert seen == [("alt", "t1"), ("default", "t2")]

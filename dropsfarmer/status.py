@@ -107,59 +107,85 @@ a{color:var(--accent)} details{margin-top:10px}
 """
 
 LOGIN_JS = r"""
-const bm = "javascript:(()=>{if(location.hostname.indexOf('kick.com')<0){alert('Open kick.com and log in first, then click this bookmark.');return}"
-  + "var m=document.cookie.match(/(?:^|;\\s*)session_token=([^;]+)/);"
-  + "if(!m){alert('Kick is hiding its login cookie from bookmarks. Use the paste box on the Drops Farmer login page instead.');return}"
-  + "window.open('" + location.origin + "/login#kick='+encodeURIComponent(decodeURIComponent(m[1])),'_blank')})()";
-document.getElementById('bm').href = bm;
+function el(tag, attrs, ...kids){ const e=document.createElement(tag);
+  for (const [k,v] of Object.entries(attrs||{})) { if (k==='text') e.textContent=v; else if (k==='html') e.innerHTML=v; else e.setAttribute(k,v); }
+  for (const k of kids) if (k) e.append(k); return e; }
+function show(e, ok, text){ e.className = ok ? 'ok' : 'err'; e.textContent = text; }
 
-function show(el, ok, text){ el.className = ok ? 'ok' : 'err'; el.textContent = text; }
+function bookmarklet(acct){
+  return "javascript:(()=>{if(location.hostname.indexOf('kick.com')<0){alert('Open kick.com and log in first, then click this bookmark.');return}"
+    + "var m=document.cookie.match(/(?:^|;\\s*)session_token=([^;]+)/);"
+    + "if(!m){alert('Kick is hiding its login cookie from bookmarks. Use the paste box on the Drops Farmer login page instead.');return}"
+    + "window.open('" + location.origin + "/login#acct=" + encodeURIComponent(acct) + "&kick='+encodeURIComponent(decodeURIComponent(m[1])),'_blank')})()";
+}
 
-async function sendKick(token){
-  const out = document.getElementById('kick-result');
+async function sendKick(acct, token){
+  const out = document.getElementById('kick-result-' + acct) || document.getElementById('global-result');
   show(out, true, 'Checking the token with Kick...');
   try {
-    const r = await fetch('/api/login/kick', {method:'POST',
+    const r = await fetch('/api/login/kick/' + encodeURIComponent(acct), {method:'POST',
       headers:{'Content-Type':'application/json','X-Requested-With':'dropsfarmer'},
       body: JSON.stringify({token})});
     const j = await r.json();
     show(out, j.ok, j.message);
-    if (j.ok) document.getElementById('kick-token').value = '';
+    const box = document.getElementById('kick-token-' + acct); if (j.ok && box) box.value = '';
   } catch (e) { show(out, false, 'Could not reach the farmer: ' + e); }
   refresh();
 }
 
-document.getElementById('kick-send').onclick = () => {
-  const t = document.getElementById('kick-token').value.trim();
-  if (t) sendKick(t);
-};
-
-if (location.hash.startsWith('#kick=')) {
-  const t = decodeURIComponent(location.hash.slice(6));
-  history.replaceState(null, '', location.pathname);   // don't leave the token in the address bar
-  sendKick(t);
+const cards = {};
+function card(key, p){
+  const acct = p.account_name || 'default', title = p.platform === 'kick' ? 'Kick' : 'Twitch';
+  const label = acct === 'default' ? title : title + ' · ' + acct;
+  const sec = el('section', {}, el('h2', {text: label}), el('p', {id: 'state-' + key, class: 'muted', text: 'Checking...'}));
+  if (p.proxy) sec.append(el('p', {class:'muted', text: 'Routed through ' + p.proxy}));
+  if (p.platform === 'twitch') {
+    const box = el('div', {id: 'code-' + key, hidden: ''},
+      el('ol', {}, el('li', {}, 'Open ', el('a', {id: 'link-' + key, target: '_blank', rel: 'noopener'}), ' (log in to Twitch as this account there).'),
+        el('li', {}, 'Type this code:', el('div', {class: 'code', id: 'ucode-' + key})),
+        el('li', {html: 'Click <b>Activate</b>. This page notices by itself within a few seconds.'})));
+    sec.append(box, el('p', {class: 'muted', text: 'The farmer asks Twitch for a code whenever this account has no valid login.'}));
+  } else {
+    const a = el('a', {class: 'bm', text: 'Send Kick login' + (acct === 'default' ? '' : ' (' + acct + ')')}); a.href = bookmarklet(acct);
+    const ta = el('textarea', {id: 'kick-token-' + acct, placeholder: 'session_token value', autocomplete: 'off', spellcheck: 'false'});
+    const btn = el('button', {text: 'Save Kick login'}); btn.onclick = () => { const t = ta.value.trim(); if (t) sendKick(acct, t); };
+    sec.append(
+      el('ol', {}, el('li', {}, 'Drag this button onto your bookmarks bar (one time only): ', a),
+        el('li', {html: 'Go to <a href="https://kick.com" target="_blank" rel="noopener">kick.com</a> and log in as this account.'}),
+        el('li', {html: 'While on kick.com, click the bookmark. A new tab opens here and says &quot;Logged in as ...&quot;.'})),
+      el('p', {id: 'kick-result-' + acct, class: 'muted'}),
+      el('details', {}, el('summary', {text: "Bookmark didn't work? Paste the token instead"}),
+        el('p', {class: 'muted', html: 'On kick.com press F12 → Application → Cookies → https://kick.com, copy the value of <code>session_token</code>, paste it here.'}),
+        ta, el('p', {}, btn)));
+  }
+  return sec;
 }
 
 async function refresh(){
-  try {
-    const s = await (await fetch('/api/status', {cache:'no-store'})).json();
-    for (const name of ['twitch','kick']) {
-      const p = s.platforms[name], el = document.getElementById(name + '-state');
-      if (!el) continue;
-      if (!p) { el.textContent = 'Not enabled in this farmer.'; continue; }
-      if (p.account) show(el, true, 'Logged in as ' + p.account + ' (' + p.state + ')');
-      else show(el, false, p.state + (p.error ? ': ' + p.error : ''));
+  let s; try { s = await (await fetch('/api/status', {cache:'no-store'})).json(); } catch (e) { return; }
+  const root = document.getElementById('accounts');
+  for (const [key, p] of Object.entries(s.platforms)) {
+    if (!p.platform) continue;
+    if (!cards[key]) { cards[key] = card(key, p); root.append(cards[key]); }
+    const st = document.getElementById('state-' + key);
+    if (p.account) show(st, true, 'Logged in as ' + p.account + ' (' + p.state + ')');
+    else show(st, false, p.state + (p.error ? ': ' + p.error : ''));
+    if (p.platform === 'twitch') {
+      const box = document.getElementById('code-' + key);
+      if (p.login) { box.hidden = false; const l = document.getElementById('link-' + key);
+        l.href = p.login.uri; l.textContent = p.login.uri; document.getElementById('ucode-' + key).textContent = p.login.code; }
+      else box.hidden = true;
     }
-    const tw = s.platforms.twitch, box = document.getElementById('twitch-code');
-    if (tw && tw.login) {
-      box.hidden = false;
-      document.getElementById('twitch-link').href = tw.login.uri;
-      document.getElementById('twitch-link').textContent = tw.login.uri;
-      document.getElementById('twitch-user-code').textContent = tw.login.code;
-    } else { box.hidden = true; }
-  } catch (e) {}
+  }
+  if (!Object.keys(cards).length) root.textContent = 'No accounts are enabled in this farmer.';
 }
-refresh(); setInterval(refresh, 4000);
+
+if (location.hash.includes('kick=')) {
+  const q = new URLSearchParams(location.hash.slice(1));
+  history.replaceState(null, '', location.pathname);   // don't leave the token in the address bar
+  refresh().then(() => sendKick(q.get('acct') || 'default', q.get('kick') || ''));
+} else { refresh(); }
+setInterval(refresh, 4000);
 """
 
 
@@ -168,29 +194,8 @@ def render_login(s: dict[str, Any]) -> str:
 <title>Drops Farmer Login</title><style>{LOGIN_CSS}</style></head><body>
 <h1>🔑 Log in to Drops Farmer</h1>
 <p class="muted"><a href="/">← back to the status page</a>. Logins are saved in the farmer's data volume and never leave this server.</p>
-
-<section><h2>Twitch</h2>
-<p id="twitch-state" class="muted">Checking...</p>
-<div id="twitch-code" hidden>
-<ol><li>Open <a id="twitch-link" target="_blank" rel="noopener"></a> (log in to Twitch there if it asks).</li>
-<li>Type this code:<div class="code" id="twitch-user-code"></div></li>
-<li>Click <b>Activate</b>. This page notices by itself within a few seconds.</li></ol></div>
-<p class="muted">The farmer asks Twitch for a code whenever it has no valid login, so if you see "Logged in", there's nothing to do.</p>
-</section>
-
-<section><h2>Kick</h2>
-<p id="kick-state" class="muted">Checking...</p>
-<ol>
-<li>Drag this button onto your browser's bookmarks bar (one time only): <a class="bm" id="bm" href="#">Send Kick login</a></li>
-<li>Go to <a href="https://kick.com" target="_blank" rel="noopener">kick.com</a> and log in as usual.</li>
-<li>While you're on kick.com, click the <b>Send Kick login</b> bookmark. A new tab opens here and says "Logged in as ...".</li>
-</ol>
-<p id="kick-result" class="muted"></p>
-<details><summary>Bookmark didn't work? Paste the token instead</summary>
-<p class="muted">On kick.com press F12 → Application → Cookies → https://kick.com, copy the value of <code>session_token</code>, paste it here.</p>
-<textarea id="kick-token" placeholder="session_token value" autocomplete="off" spellcheck="false"></textarea>
-<p><button id="kick-send">Save Kick login</button></p></details>
-</section>
+<p id="global-result" class="muted"></p>
+<div id="accounts"></div>
 <p class="muted">Anyone who can open this page can log the farmer into a different account, so keep it LAN/VPN-only.</p>
 <script>{LOGIN_JS}</script></body></html>"""
 
@@ -225,8 +230,10 @@ async def handle_action(status: Status, path: str, headers: dict[str, str], body
     # answer, so random web pages can't post logins into your farmer.
     if headers.get("x-requested-with") != "dropsfarmer":
         return 403, {"ok": False, "message": "missing X-Requested-With header"}
-    name = {"/api/login/kick": "kick_token"}.get(path)
-    action = status.actions.get(name or "")
+    parts = path.strip("/").split("/")   # api / login / kick [/ account]
+    platform = parts[2] if len(parts) > 2 else ""
+    account = parts[3] if len(parts) > 3 and parts[3] else "default"
+    action = status.actions.get(f"{platform}_token:{account}") if platform == "kick" else None
     if action is None:
         return 404, {"ok": False, "message": "That platform isn't enabled in this farmer."}
     try:

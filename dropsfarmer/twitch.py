@@ -108,16 +108,18 @@ class TwitchPlatform(Platform):
         self.cfg = cfg
         self.config = config
         self.store = store
+        self.account = cfg.account
+        self.proxy = cfg.proxy or config.proxy
         client_name = str(cfg.extra.get("client", DEFAULT_CLIENT))
         if client_name not in CLIENTS:
             raise ValueError(f"[twitch] client must be one of {sorted(CLIENTS)}, not {client_name!r}")
         self.client = CLIENTS[client_name]
         self.user_agent = random.choice(self.client.user_agents)
         self.http = Http(headers={"User-Agent": self.user_agent, "Accept-Language": "en-US"},
-                         proxy=config.proxy)
+                         proxy=self.proxy)
         self.hashes: dict[str, str] = dict(cfg.extra.get("gql_hashes", {}) or {})
         self.session_id = secrets.token_hex(8)
-        state = store.load("twitch")
+        state = store.load(self.store_key)
         self.access_token: str = cfg.extra.get("access_token") or state.get("access_token", "")
         self.device_id: str = state.get("device_id") or secrets.token_hex(16)
         self.user_id: str = state.get("user_id", "")
@@ -155,7 +157,7 @@ class TwitchPlatform(Platform):
         return bool(self.user_id)
 
     def _save(self) -> None:
-        self.store.save("twitch", {"access_token": self.access_token, "device_id": self.device_id,
+        self.store.save(self.store_key, {"access_token": self.access_token, "device_id": self.device_id,
                                    "user_id": self.user_id, "login": self.login_name})
 
     async def login(self, interactive: bool = True) -> str:
@@ -213,7 +215,7 @@ class TwitchPlatform(Platform):
             log.warning("Device code expired. Fetching a fresh one.")
 
     def logout(self) -> None:
-        self.store.delete("twitch")
+        self.store.delete(self.store_key)
 
     # ------------------------------------------------------------------ GQL
     def op(self, key: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:

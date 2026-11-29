@@ -1,0 +1,27 @@
+# Example config for several accounts and VPN routes. Start from deploy/config.docker.toml
+# and add sections like these. Each account logs in separately on the /login page.
+
+[general]
+data_dir = "/data"
+status_port = 8089
+
+[twitch]
+enabled = true
+priority = ["Rust"]          # shared by every Twitch account unless an account overrides it
+
+[[twitch.accounts]]
+name = "main"                # lowercase letters, digits, - and _
+                             # no proxy: goes out directly
+
+[[twitch.accounts]]
+name = "alt"
+proxy = "http://vpn-main:8888"   # this account's traffic goes through the vpn-main container
+priority = ["Marvel Rivals"]      # any platform setting can be overridden per account
+
+[kick]
+enabled = true
+
+[[kick.accounts]]
+name = "main"
+
+# Accounts without a [[...accounts]] list behave like before: one account called "default".
