@@ -74,7 +74,7 @@ class Status:
                         g["unlinked"], g["link_url"] = True, c.get("link_url", "")
             games = [{k: v for k, v in g.items() if k != "ids"} | {"live": True} for g in live.values()]
             games.sort(key=lambda g: (-g["active"], -g["upcoming"], g["name"].casefold()))
-            for name in popular:
+            for name in sorted(popular, key=str.casefold):
                 if norm(name) not in live:
                     games.append({"name": name, "image": "", "active": 0, "upcoming": 0,
                                   "unlinked": False, "link_url": "", "live": False})

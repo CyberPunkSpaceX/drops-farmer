@@ -411,10 +411,17 @@ class Farmer:
     async def _cycle(self) -> None:
         self.reselect.clear()
         await self.refresh()
-        ranked = rank_campaigns(self.campaigns, self.pcfg())
+        cfg = self.pcfg()
+        ranked = rank_campaigns(self.campaigns, cfg)
         if not ranked:
             await self.p.stop_watching()
             self.current = None
+            if cfg.priority_only and not cfg.priority:
+                self._st(state="idle: no games picked yet (pick some on the Pick games page)",
+                         watching=None, error="")
+                self.log.info("No games picked, so no farming. Pick some on the /games page.")
+                await self._nap(self.config.idle_minutes * 60)
+                return
             self._st(state="idle: nothing to mine", watching=None, error="")
             self.log.info("Nothing to mine right now. Napping %s like a cat on a server rack.",
                           fmt_minutes(self.config.idle_minutes))

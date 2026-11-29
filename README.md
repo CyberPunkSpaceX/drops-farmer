@@ -132,9 +132,13 @@ When `status_port` is set (it is in Docker), the farmer serves a few pages:
 | Page | What it's for |
 |---|---|
 | `/` | Status: what each account is watching, recent claims |
-| `/games` | **Pick games.** Games with live drop campaigns come first, then games that often run drops. ☆ Pick a game to farm it first (use ↑ ↓ to set the order), or block it with **Never**. Choose "Only farm my picks" to ignore everything else. Type a game that isn't listed and press Enter to add it. |
+| `/games` | **Pick games.** Games with live drop campaigns come first, then ~90 games that have run drops before (EVE Online, World of Warships, War Thunder...). ☆ Pick a game to farm it first (use ↑ ↓ to set the order), or block it with **Never**. Choose "Only farm my picks" to ignore everything else. Type a game that isn't listed and press Enter to add it. |
 | `/inventory` | Every current and upcoming campaign per account, with each drop's progress, what's claimed, what's #1 in line, why the others are skipped, and a link when a game account isn't linked yet. **Refresh campaigns now** skips the wait. |
 | `/login` | Twitch code and Kick login |
+
+In Docker the farmer **farms nothing until you pick games** there (the image's config sets
+`priority_only = true` with an empty list). Run from source with the example config, it farms every
+game until you pick some.
 
 Picks saved on `/games` are stored in the data volume (`games.json`). They replace `priority`,
 `priority_only` and `exclude` from config.toml for every account on that platform, and the farmer

@@ -545,8 +545,7 @@ def test_game_settings_override_config_and_reset(tmp_path):
     assert cfg.priority == ["Marvel Rivals", "Rust"] and cfg.priority_only
     assert cfg.exclude == ["Fortnite"]          # a game can't be both picked and blocked
     assert gs.apply("kick", base) is base       # per platform
-    with pytest.raises(ValueError):
-        gs.update("twitch", {"mode": "only", "priority": []})
+    assert gs.update("twitch", {"mode": "only", "priority": []})["priority"] == []   # = farm nothing
     with pytest.raises(ValueError):
         gs.update("youtube", {"mode": "all"})
     gs.update("twitch", {"reset": True})
@@ -601,6 +600,7 @@ def test_games_api_and_save(tmp_path):
     assert games[0] == {"name": "Marvel Rivals", "image": "", "active": 1, "upcoming": 1, "unlinked": True,
                         "link_url": "https://x", "live": True}
     assert any(g["name"] == "Rust" and not g["live"] for g in games)
+    assert any(g["name"] == "EVE Online" for g in games) and any(g["name"] == "World of Warships" for g in games)
     assert not any(g["name"] == "Marvel Rivals" and not g["live"] for g in games)   # no duplicate
     assert api["twitch"]["settings"]["priority"] == ["Rust"] and not api["twitch"]["saved"]
     assert out["page"][0] == 200 and "Pick games" in out["page"][1] and out["inv"][0] == 200
@@ -624,3 +624,21 @@ def test_new_game_picks_interrupt_the_current_watch(monkeypatch):
         await asyncio.wait_for(task, 1)
 
     asyncio.run(go())
+
+
+def test_docker_config_farms_nothing_until_games_are_picked(monkeypatch):
+    import dropsfarmer.engine as engine
+    monkeypatch.delenv("DROPSFARMER_DATA_DIR", raising=False)
+    cfg = load_config(Path(__file__).parent.parent / "deploy" / "config.docker.toml")
+    assert cfg.twitch.priority_only and not cfg.twitch.priority
+    assert rank_campaigns([mk_campaign("a", "Rust", 5)], cfg.twitch) == []
+
+    fp = FakePlatform()
+    seen = {}
+
+    class St:
+        def set(self, key, **f):
+            seen.update(f)
+    farmer = Farmer(fp, PlatformConfig(priority_only=True), Config(idle_minutes=0.001), status=St())
+    asyncio.run(farmer._cycle())
+    assert "no games picked" in seen["state"] and fp.watching is None
