@@ -19,6 +19,7 @@ exclude = []               # games to never mine
 channel_blacklist = []     # channel logins to never watch
 include_unlinked = false   # mine campaigns whose game account isn't linked (you won't get the item)
 skip_impossible = true     # skip drops that can't finish before the campaign ends
+client = "smartbox"        # Twitch app to log in as: "smartbox" (Android TV) or "mobile_web"
 
 # Twitch occasionally rotates its GQL query hashes. If the log yells
 # "hash ... is outdated", paste the new one here, e.g.:

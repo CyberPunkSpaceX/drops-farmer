@@ -1,7 +1,7 @@
 """Twitch: device-code login, GQL campaigns, HLS-chunk 'watching', and claiming.
 
-Approach borrowed from the open-source TwitchDropsMiner: we pretend to be the Android
-app, ask GQL for campaigns, and 'watch' by HEAD-requesting the lowest quality stream
+Approach borrowed from the open-source TwitchDropsMiner: we pretend to be one of Twitch's
+own apps (the Android TV app by default, since it supports code logins), ask GQL for campaigns, and 'watch' by HEAD-requesting the lowest quality stream
 chunks every ~20 seconds. No video is downloaded; your bandwidth lives to see another day.
 """
 
@@ -25,15 +25,32 @@ from .util import chunked, dig, deep_merge, now, parse_time, slugify
 
 log = logging.getLogger("dropsfarmer.twitch")
 
-CLIENT_ID = "kd1unb4b3q4t58fwlpcbzcbnm76a8fp"  # Twitch Android app
-CLIENT_URL = "https://www.twitch.tv"
 GQL_URL = "https://gql.twitch.tv/gql"
-USER_AGENTS = [
-    "Dalvik/2.1.0 (Linux; U; Android 16; SM-S911B Build/TP1A.220624.014) tv.twitch.android.app/31.8.0/3108006",
-    "Dalvik/2.1.0 (Linux; U; Android 16; SM-S938B Build/BP2A.250605.031) tv.twitch.android.app/31.8.0/3108006",
-    "Dalvik/2.1.0 (Linux; U; Android 15; SM-G990B Build/AP3A.240905.015.A2) tv.twitch.android.app/31.8.0/3108006",
-    "Dalvik/2.1.0 (Linux; U; Android 14; SM-X306B Build/UP1A.231005.007) tv.twitch.android.app/31.8.0/3108006",
-]
+
+
+class ClientProfile:
+    def __init__(self, client_id: str, url: str, user_agents: list[str]):
+        self.client_id = client_id
+        self.url = url
+        self.user_agents = user_agents
+
+
+# Which Twitch app we pretend to be. The login uses Twitch's device-code flow
+# ("type this code at twitch.tv/activate"), and only some first-party clients may use it:
+# the Android app and the website answer "invalid client" (checked 2026-11-29).
+CLIENTS: dict[str, ClientProfile] = {
+    "smartbox": ClientProfile(  # Twitch's Android TV app: made for typing codes on a TV
+        "ue6666qo983tsx6so1t0vnawi233wa", "https://android.tv.twitch.tv",
+        ["Mozilla/5.0 (Linux; Android 7.1; Smart Box C1) AppleWebKit/537.36 "
+         "(KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36"]),
+    "mobile_web": ClientProfile(
+        "r8s4dac0uhzifbpu9sjdiwzctle17ff", "https://m.twitch.tv",
+        ["Mozilla/5.0 (Linux; Android 16) AppleWebKit/537.36 (KHTML, like Gecko) "
+         "Chrome/156.0.8078.54 Mobile Safari/537.36",
+         "Mozilla/5.0 (Linux; Android 16; SM-A205U) AppleWebKit/537.36 (KHTML, like Gecko) "
+         "Chrome/156.0.8078.54 Mobile Safari/537.36"]),
+}
+DEFAULT_CLIENT = "smartbox"
 
 # Persisted GQL queries. Twitch rotates these hashes occasionally; override any of them
 # in config.toml under [twitch.gql_hashes] without touching code.
@@ -93,7 +110,11 @@ class TwitchPlatform(Platform):
         self.store = store
         self.account = cfg.account
         self.proxy = cfg.proxy or config.proxy
-        self.user_agent = random.choice(USER_AGENTS)
+        client_name = str(cfg.extra.get("client", DEFAULT_CLIENT))
+        if client_name not in CLIENTS:
+            raise ValueError(f"[twitch] client must be one of {sorted(CLIENTS)}, not {client_name!r}")
+        self.client = CLIENTS[client_name]
+        self.user_agent = random.choice(self.client.user_agents)
         self.http = Http(headers={"User-Agent": self.user_agent, "Accept-Language": "en-US"},
                          proxy=self.proxy)
         self.hashes: dict[str, str] = dict(cfg.extra.get("gql_hashes", {}) or {})
@@ -109,12 +130,12 @@ class TwitchPlatform(Platform):
     # ------------------------------------------------------------------ auth
     def _auth_headers(self) -> dict[str, str]:
         return {
-            "Client-Id": CLIENT_ID,
+            "Client-Id": self.client.client_id,
             "Authorization": f"OAuth {self.access_token}",
             "X-Device-Id": self.device_id,
             "Client-Session-Id": self.session_id,
-            "Origin": CLIENT_URL,
-            "Referer": CLIENT_URL,
+            "Origin": self.client.url,
+            "Referer": self.client.url + "/",
         }
 
     async def _validate(self) -> bool:
@@ -126,8 +147,9 @@ class TwitchPlatform(Platform):
         if resp.status_code == 401:
             return False
         data = parse_json(resp) or {}
-        if data.get("client_id") and data["client_id"] != CLIENT_ID:
-            log.warning("Saved token belongs to a different client ID; logging in again.")
+        if data.get("client_id") and data["client_id"] != self.client.client_id:
+            log.warning("Saved Twitch login was made for a different Twitch app; logging in again.")
+            self.access_token = ""
             return False
         self.user_id = str(data.get("user_id", ""))
         self.login_name = data.get("login", self.login_name)
@@ -149,11 +171,12 @@ class TwitchPlatform(Platform):
         return self.login_name or self.user_id
 
     async def _device_flow(self) -> None:
-        headers = {"Client-Id": CLIENT_ID, "X-Device-Id": self.device_id, "Origin": CLIENT_URL,
-                   "Referer": CLIENT_URL, "Accept": "application/json"}
+        headers = {"Client-Id": self.client.client_id, "X-Device-Id": self.device_id,
+                   "Origin": self.client.url, "Referer": self.client.url + "/",
+                   "Accept": "application/json"}
         while True:
             data = await self.http.post_json("https://id.twitch.tv/oauth2/device", headers=headers,
-                                             data={"client_id": CLIENT_ID, "scopes": ""})
+                                             data={"client_id": self.client.client_id, "scopes": ""})
             uri = data["verification_uri"]
             code = data["user_code"]
             interval = int(data.get("interval", 5))
@@ -178,7 +201,7 @@ class TwitchPlatform(Platform):
                 waited += interval
                 resp = await self.http.request(
                     "POST", "https://id.twitch.tv/oauth2/token", headers=headers,
-                    data={"client_id": CLIENT_ID, "device_code": data["device_code"],
+                    data={"client_id": self.client.client_id, "device_code": data["device_code"],
                           "grant_type": "urn:ietf:params:oauth:grant-type:device_code"},
                     ok_statuses=(400,), retries=2)
                 if resp.status_code == 200:

@@ -423,6 +423,35 @@ def test_farmer_waits_for_login_then_relogs_after_expiry(monkeypatch):
     assert fp.logins >= 2 and fp.fetches >= 2
 
 
+def test_twitch_uses_a_device_code_capable_client():
+    p = twitch.TwitchPlatform(PlatformConfig(), Config(data_dir=Path("/nonexistent-dropsfarmer")),
+                              Store(Path("/nonexistent-dropsfarmer")))
+    h = p._auth_headers()
+    # The Android app id answers "invalid client" to the device-code login, so it must not be used
+    assert h["Client-Id"] == "ue6666qo983tsx6so1t0vnawi233wa"
+    assert h["Origin"] == "https://android.tv.twitch.tv"
+    with pytest.raises(ValueError):
+        twitch.TwitchPlatform(PlatformConfig(extra={"client": "android"}),
+                              Config(data_dir=Path("/nonexistent-dropsfarmer")), Store(Path("/nonexistent-dropsfarmer")))
+
+
+def test_twitch_drops_token_from_other_client(monkeypatch):
+    p = twitch.TwitchPlatform(PlatformConfig(), Config(data_dir=Path("/nonexistent-dropsfarmer")),
+                              Store(Path("/nonexistent-dropsfarmer")))
+    p.access_token = "tok"
+
+    class R:
+        status_code = 200
+        text = '{"client_id": "kd1unb4b3q4t58fwlpcbzcbnm76a8fp", "user_id": "1", "login": "x"}'
+        url = "u"
+
+    async def fake_request(*a, **k):
+        return R()
+
+    monkeypatch.setattr(p.http, "request", fake_request)
+    assert asyncio.run(p._validate()) is False and p.access_token == ""
+
+
 def test_accounts_config_inherit_and_override(tmp_path):
     from dropsfarmer.cli import make_platforms
     from dropsfarmer.config import mask_proxy
