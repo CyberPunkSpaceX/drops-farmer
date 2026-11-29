@@ -128,7 +128,7 @@ soonest first. Drops that can't be finished before their campaign ends are skipp
 
 Every push to `main` builds `ghcr.io/cyberpunkspacex/drops-farmer:latest` (plus a
 `sha-xxxxxxx` tag) through GitHub Actions. The container runs headless and serves a
-small **status page on port 8089**: what it's watching, campaign progress, recent claims,
+small **status page on port 8089** inside the container (the swarm stack publishes it on **8092**): what it's watching, campaign progress, recent claims,
 and the **Twitch login code** when it needs one. JSON lives at `/api/status`.
 
 Saved logins and logs live in the `/data` volume. That's a local volume (SQLite-style
@@ -145,7 +145,7 @@ docker secret create dropsfarmer_kick_session_token -
 DF_NODE=CP-DOCKER-SWARM-01 docker stack deploy --with-registry-auth \
   -c deploy/drops-farmer-stack.yml drops-farmer
 
-# 3. Twitch login: open the status page (http://<node>:8089/) or the logs,
+# 3. Twitch login: open the status page (http://<node>:8092/) or the logs,
 #    go to twitch.tv/activate and type the code shown there. Done once; the token is saved.
 docker service logs -f drops-farmer_farmer
 ```
@@ -162,7 +162,8 @@ docker service update --secret-rm dropsfarmer_kick_session_token \
 To change settings (priority games, Discord webhook...), copy `deploy/config.docker.toml`,
 edit it, and mount it over `/app/config.toml` as a docker config.
 
-`deploy/backup.sh` tars the data volume to `/mnt/gluster/backups/drops-farmer` and keeps 14 days.
+Nightly backup: `sudo sh deploy/install-backup.sh` installs a systemd timer (04:45 UTC) that runs
+`deploy/backup.sh`, which tars the data volume to `/mnt/gluster/backups/drops-farmer` and keeps 30 days.
 
 ## When it breaks
 

@@ -1,0 +1,8 @@
+[Unit]
+Description=Back up the drops-farmer data volume to Gluster
+After=docker.service mnt-gluster.mount
+Requires=mnt-gluster.mount
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/drops-farmer-backup.sh

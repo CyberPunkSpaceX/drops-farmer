@@ -12,7 +12,7 @@ services:
       - dropsfarmer_kick_session_token
     ports:
       - target: 8089
-        published: 8089
+        published: 8092               # 8089 is taken on the swarm (LSE portal, host mode)
         protocol: tcp
         mode: ingress
     deploy:
