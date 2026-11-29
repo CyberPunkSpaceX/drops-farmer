@@ -1,0 +1,428 @@
+"""Twitch: device-code login, GQL campaigns, HLS-chunk 'watching', and claiming.
+
+Approach borrowed from the open-source TwitchDropsMiner: we pretend to be the Android
+app, ask GQL for campaigns, and 'watch' by HEAD-requesting the lowest quality stream
+chunks every ~20 seconds. No video is downloaded; your bandwidth lives to see another day.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import logging
+import random
+import re
+import secrets
+import sys
+import webbrowser
+from typing import Any
+
+from .config import Config, PlatformConfig, Store
+from .engine import Campaign, Channel, Drop, Platform, shuffle_top
+from .http import Http, HttpError, parse_json
+from .util import chunked, dig, deep_merge, now, parse_time, slugify
+
+log = logging.getLogger("dropsfarmer.twitch")
+
+CLIENT_ID = "kd1unb4b3q4t58fwlpcbzcbnm76a8fp"  # Twitch Android app
+CLIENT_URL = "https://www.twitch.tv"
+GQL_URL = "https://gql.twitch.tv/gql"
+USER_AGENTS = [
+    "Dalvik/2.1.0 (Linux; U; Android 16; SM-S911B Build/TP1A.220624.014) tv.twitch.android.app/31.8.0/3108006",
+    "Dalvik/2.1.0 (Linux; U; Android 16; SM-S938B Build/BP2A.250605.031) tv.twitch.android.app/31.8.0/3108006",
+    "Dalvik/2.1.0 (Linux; U; Android 15; SM-G990B Build/AP3A.240905.015.A2) tv.twitch.android.app/31.8.0/3108006",
+    "Dalvik/2.1.0 (Linux; U; Android 14; SM-X306B Build/UP1A.231005.007) tv.twitch.android.app/31.8.0/3108006",
+]
+
+# Persisted GQL queries. Twitch rotates these hashes occasionally; override any of them
+# in config.toml under [twitch.gql_hashes] without touching code.
+GQL_OPS: dict[str, tuple[str, str, dict[str, Any]]] = {
+    "Inventory": ("Inventory", "8337eb8541b314040b0edde0c09c5c7a2783ba1960aa9edfbf3bac16d0fec404",
+                  {"fetchRewardCampaigns": False}),
+    "Campaigns": ("ViewerDropsDashboard", "c16bb890cc8ce7647a96ee69cd313d423a378a3dedadf630a1017cde18975feb",
+                  {"fetchRewardCampaigns": False}),
+    "CampaignDetails": ("DropCampaignDetails", "039277bf98f3130929262cc7c6efd9c141ca3749cb6dca442fc8ead9a53f77c1",
+                        {"channelLogin": "", "dropID": ""}),
+    "CurrentDrop": ("DropCurrentSessionContext", "4d06b702d25d652afb9ef835d2a550031f1cf762b193523a92166f40ea3d142b",
+                    {"channelID": "", "channelLogin": ""}),
+    "ClaimDrop": ("DropsPage_ClaimDropRewards", "a455deea71bdc9015b78eb49f4acfbce8baa7ccbedd28e549bb025bd0f751930",
+                  {"input": {"dropInstanceID": ""}}),
+    "GetStreamInfo": ("VideoPlayerStreamInfoOverlayChannel",
+                      "198492e0857f6aedead9665c81c5a06d67b25b58034649687124083ff288597d",
+                      {"channel": ""}),
+    "PlaybackAccessToken": ("PlaybackAccessToken", "ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9",
+                            {"isLive": True, "isVod": False, "login": "", "platform": "web",
+                             "playerType": "site", "vodID": ""}),
+    "GameDirectory": ("DirectoryPage_Game", "86bcceb4e8b1a51256ff8eed8bd8aae4acacf80d737efe904f84f3aeadf8cafd",
+                      {"limit": 30, "slug": "", "imageWidth": 50, "includeCostreaming": False,
+                       "options": {"broadcasterLanguages": [], "freeformTags": None,
+                                   "includeRestricted": ["SUB_ONLY_LIVE"],
+                                   "recommendationsContext": {"platform": "web"},
+                                   "sort": "RELEVANCE", "systemFilters": ["DROPS_ENABLED"],
+                                   "tags": [], "requestID": "JIRA-VXP-2397"},
+                       "sortTypeIsRecency": False}),
+}
+
+
+class GQLError(Exception):
+    pass
+
+
+class LoginRequired(Exception):
+    pass
+
+
+def _merge_vars(base: dict, extra: dict) -> dict:
+    out = copy.deepcopy(base)
+    for k, v in extra.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _merge_vars(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+class TwitchPlatform(Platform):
+    name = "twitch"
+    heartbeat_seconds = 20.0
+    probe_minutes = 1.0
+
+    def __init__(self, cfg: PlatformConfig, config: Config, store: Store):
+        self.cfg = cfg
+        self.config = config
+        self.store = store
+        self.user_agent = random.choice(USER_AGENTS)
+        self.http = Http(headers={"User-Agent": self.user_agent, "Accept-Language": "en-US"},
+                         proxy=config.proxy)
+        self.hashes: dict[str, str] = dict(cfg.extra.get("gql_hashes", {}) or {})
+        self.session_id = secrets.token_hex(8)
+        state = store.load("twitch")
+        self.access_token: str = cfg.extra.get("access_token") or state.get("access_token", "")
+        self.device_id: str = state.get("device_id") or secrets.token_hex(16)
+        self.user_id: str = state.get("user_id", "")
+        self.login_name: str = state.get("login", "")
+        self._stream_url: str | None = None
+        self._watching: Channel | None = None
+
+    # ------------------------------------------------------------------ auth
+    def _auth_headers(self) -> dict[str, str]:
+        return {
+            "Client-Id": CLIENT_ID,
+            "Authorization": f"OAuth {self.access_token}",
+            "X-Device-Id": self.device_id,
+            "Client-Session-Id": self.session_id,
+            "Origin": CLIENT_URL,
+            "Referer": CLIENT_URL,
+        }
+
+    async def _validate(self) -> bool:
+        if not self.access_token:
+            return False
+        resp = await self.http.request("GET", "https://id.twitch.tv/oauth2/validate",
+                                       headers={"Authorization": f"OAuth {self.access_token}"},
+                                       ok_statuses=(401,))
+        if resp.status_code == 401:
+            return False
+        data = parse_json(resp) or {}
+        if data.get("client_id") and data["client_id"] != CLIENT_ID:
+            log.warning("Saved token belongs to a different client ID; logging in again.")
+            return False
+        self.user_id = str(data.get("user_id", ""))
+        self.login_name = data.get("login", self.login_name)
+        self._save()
+        return bool(self.user_id)
+
+    def _save(self) -> None:
+        self.store.save("twitch", {"access_token": self.access_token, "device_id": self.device_id,
+                                   "user_id": self.user_id, "login": self.login_name})
+
+    async def login(self, interactive: bool = True) -> str:
+        if await self._validate():
+            return self.login_name or self.user_id
+        if not interactive:
+            raise LoginRequired("Twitch login required. Run: python -m dropsfarmer login twitch")
+        await self._device_flow()
+        if not await self._validate():
+            raise LoginRequired("Twitch accepted the code but the token doesn't validate. Weird. Try again.")
+        return self.login_name or self.user_id
+
+    async def _device_flow(self) -> None:
+        headers = {"Client-Id": CLIENT_ID, "X-Device-Id": self.device_id, "Origin": CLIENT_URL,
+                   "Referer": CLIENT_URL, "Accept": "application/json"}
+        while True:
+            data = await self.http.post_json("https://id.twitch.tv/oauth2/device", headers=headers,
+                                             data={"client_id": CLIENT_ID, "scopes": ""})
+            uri = data["verification_uri"]
+            code = data["user_code"]
+            interval = int(data.get("interval", 5))
+            expires = int(data.get("expires_in", 1800))
+            print("\n" + "=" * 60)
+            print("  TWITCH LOGIN")
+            print(f"  1. Open {uri}")
+            print(f"  2. Enter the code: {code}")
+            print("  (You have 30 minutes. No pressure. Well, some pressure.)")
+            print("=" * 60 + "\n")
+            log.warning("Twitch login needed: open %s and enter code %s", uri, code)
+            if self.on_login_prompt:
+                self.on_login_prompt({"uri": uri, "code": code})
+            if sys.stdout.isatty():
+                try:
+                    webbrowser.open(uri)
+                except Exception:
+                    pass
+            waited = 0
+            while waited < expires:
+                await asyncio.sleep(interval)
+                waited += interval
+                resp = await self.http.request(
+                    "POST", "https://id.twitch.tv/oauth2/token", headers=headers,
+                    data={"client_id": CLIENT_ID, "device_code": data["device_code"],
+                          "grant_type": "urn:ietf:params:oauth:grant-type:device_code"},
+                    ok_statuses=(400,), retries=2)
+                if resp.status_code == 200:
+                    tok = parse_json(resp)
+                    self.access_token = tok["access_token"]
+                    self._save()
+                    if self.on_login_prompt:
+                        self.on_login_prompt(None)
+                    log.info("Twitch login successful. The machine has your soul now (and a token).")
+                    return
+            log.warning("Device code expired. Fetching a fresh one.")
+
+    def logout(self) -> None:
+        self.store.delete("twitch")
+
+    # ------------------------------------------------------------------ GQL
+    def op(self, key: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
+        name, sha, base_vars = GQL_OPS[key]
+        sha = self.hashes.get(key) or self.hashes.get(name) or sha
+        return {
+            "operationName": name,
+            "extensions": {"persistedQuery": {"version": 1, "sha256Hash": sha}},
+            "variables": _merge_vars(base_vars, variables or {}),
+        }
+
+    async def gql(self, ops: dict | list[dict]) -> Any:
+        single = isinstance(ops, dict)
+        payload = ops
+        for attempt in range(3):
+            data = await self.http.post_json(GQL_URL, json=payload, headers=self._auth_headers())
+            responses = [data] if single else data
+            if not isinstance(responses, list):
+                raise GQLError(f"Unexpected GQL response: {str(data)[:200]}")
+            retry = False
+            for r in responses:
+                for err in (r or {}).get("errors") or []:
+                    msg = err.get("message", "")
+                    opname = dig(r, "extensions", "operationName", default="?")
+                    if msg == "PersistedQueryNotFound":
+                        raise GQLError(
+                            f"Twitch says the GQL hash for '{opname}' is outdated. Grab the new hash "
+                            "(e.g. from the TwitchDropsMiner repo's constants.py or your browser's "
+                            "devtools) and set it under [twitch.gql_hashes] in config.toml.")
+                    if msg in ("service error", "service timeout", "service unavailable", "context deadline exceeded"):
+                        retry = True
+                    elif msg:
+                        raise GQLError(f"GQL error in {opname}: {msg}")
+            if not retry:
+                return data
+            await asyncio.sleep(2 ** attempt)
+        raise GQLError("Twitch GQL kept returning service errors.")
+
+    # ------------------------------------------------------------------ campaigns
+    async def fetch_campaigns(self) -> list[Campaign]:
+        inv = await self.gql(self.op("Inventory"))
+        inventory = dig(inv, "data", "currentUser", "inventory", default={}) or {}
+        in_progress = {c["id"]: c for c in inventory.get("dropCampaignsInProgress") or []}
+        claimed_benefits = {b["id"]: parse_time(b.get("lastAwardedAt"))
+                            for b in inventory.get("gameEventDrops") or [] if b.get("id")}
+
+        dash = await self.gql(self.op("Campaigns"))
+        available = {c["id"]: c for c in dig(dash, "data", "currentUser", "dropCampaigns", default=[]) or []
+                     if c.get("status") in ("ACTIVE", "UPCOMING")}
+
+        details: dict[str, dict] = {}
+        for batch in chunked(list(available), 20):
+            resp = await self.gql([self.op("CampaignDetails", {"channelLogin": str(self.user_id), "dropID": cid})
+                                   for cid in batch])
+            for r in resp:
+                camp = dig(r, "data", "user", "dropCampaign")
+                if camp and camp.get("id"):
+                    details[camp["id"]] = camp
+
+        campaigns = []
+        for cid in set(available) | set(in_progress):
+            merged = deep_merge(in_progress.get(cid, {}), deep_merge(details.get(cid, {}), available.get(cid, {})))
+            try:
+                campaigns.append(parse_campaign(merged, claimed_benefits))
+            except (KeyError, TypeError) as exc:
+                log.debug("Skipping weird campaign %s: %s", cid, exc)
+        return campaigns
+
+    async def claim(self, campaign: Campaign, drop: Drop) -> bool:
+        if not drop.claim_ref:
+            return False
+        resp = await self.gql(self.op("ClaimDrop", {"input": {"dropInstanceID": drop.claim_ref}}))
+        status = dig(resp, "data", "claimDropRewards", "status")
+        return status in ("ELIGIBLE_FOR_ALL", "DROP_INSTANCE_ALREADY_CLAIMED")
+
+    # ------------------------------------------------------------------ channels
+    async def _stream_info(self, logins: list[str]) -> dict[str, dict]:
+        out: dict[str, dict] = {}
+        for batch in chunked(logins, 20):
+            resp = await self.gql([self.op("GetStreamInfo", {"channel": login}) for login in batch])
+            for login, r in zip(batch, resp):
+                user = dig(r, "data", "user")
+                if user:
+                    out[login.casefold()] = user
+        return out
+
+    async def find_channels(self, campaign: Campaign) -> list[Channel]:
+        channels: list[Channel] = []
+        if campaign.channels:
+            infos = await self._stream_info(campaign.channels)
+            for login, user in infos.items():
+                ch = channel_from_user(user)
+                if ch and ch.game_id == campaign.game_id:
+                    channels.append(ch)
+        else:
+            slug = campaign.game_slug or slugify(campaign.game_name)
+            resp = await self.gql(self.op("GameDirectory", {"slug": slug, "limit": 30}))
+            for edge in dig(resp, "data", "game", "streams", "edges", default=[]) or []:
+                node = edge.get("node") or {}
+                b = node.get("broadcaster")
+                if not b:
+                    continue
+                channels.append(Channel(
+                    id=str(b["id"]), login=b["login"], display_name=b.get("displayName", ""),
+                    game_id=str(dig(node, "game", "id", default=campaign.game_id)),
+                    game_name=dig(node, "game", "name", default=campaign.game_name),
+                    viewers=int(node.get("viewersCount") or 0), stream_id=str(node.get("id", ""))))
+        channels.sort(key=lambda c: c.viewers, reverse=True)
+        return shuffle_top(channels)
+
+    async def check_channel(self, channel: Channel, campaign: Campaign) -> bool:
+        infos = await self._stream_info([channel.login])
+        user = infos.get(channel.login.casefold())
+        ch = channel_from_user(user) if user else None
+        return bool(ch and ch.game_id == campaign.game_id)
+
+    # ------------------------------------------------------------------ watching
+    async def start_watching(self, channel: Channel) -> None:
+        self._watching = channel
+        self._stream_url = None
+
+    async def stop_watching(self) -> None:
+        self._watching = None
+        self._stream_url = None
+
+    async def _get_stream_url(self, channel: Channel) -> str | None:
+        if self._stream_url:
+            return self._stream_url
+        resp = await self.gql(self.op("PlaybackAccessToken", {"login": channel.login}))
+        token = dig(resp, "data", "streamPlaybackAccessToken")
+        if not token:
+            return None
+        r = await self.http.request(
+            "GET", f"https://usher.ttvnw.net/api/channel/hls/{channel.login}.m3u8",
+            params={"sig": token["signature"], "token": token["value"], "allow_source": "true",
+                    "player_type": "site"}, ok_statuses=(403, 404), retries=1)
+        if r.status_code != 200:
+            return None
+        lines = [ln.strip() for ln in r.text.splitlines() if ln.strip().startswith("http")]
+        if not lines:
+            return None
+        self._stream_url = lines[-1]  # last variant is usually the potato-quality one
+        return self._stream_url
+
+    async def heartbeat(self, channel: Channel) -> bool:
+        url = await self._get_stream_url(channel)
+        if not url:
+            return False
+        r = await self.http.request("GET", url, headers={"Connection": "close"},
+                                    ok_statuses=(403, 404), retries=1)
+        if r.status_code != 200:
+            self._stream_url = None  # token probably expired; refetch next time
+            return False
+        text = re.sub(r'"url": ?".+}",', "", r.text)
+        if text.lstrip().startswith(("{", "[")):
+            try:
+                err = json.loads(text)
+                log.debug("Playlist error: %s", err)
+            except json.JSONDecodeError:
+                pass
+            self._stream_url = None
+            return False
+        chunks = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("http")]
+        if not chunks:
+            return False
+        # HEAD the newest few segments: enough for Twitch to count us, zero video downloaded
+        for chunk in chunks[-3:]:
+            h = await self.http.request("HEAD", chunk, ok_statuses=(403, 404, 410), retries=1)
+            if h.status_code != 200:
+                return False
+        return True
+
+    async def probe_progress(self, channel: Channel, campaign: Campaign) -> float | None:
+        resp = await self.gql(self.op("CurrentDrop", {"channelID": channel.id}))
+        session = dig(resp, "data", "currentUser", "dropCurrentSession")
+        if session:
+            drop = campaign.drop(str(session.get("dropID")))
+            if drop is not None:
+                drop.current_minutes = float(session.get("currentMinutesWatched") or 0)
+                if session.get("requiredMinutesWatched"):
+                    drop.required_minutes = float(session["requiredMinutesWatched"])
+        return campaign.minutes_total
+
+    async def close(self) -> None:
+        await self.stop_watching()
+        await self.http.close()
+
+
+# ---------------------------------------------------------------------- parsing (pure, testable)
+
+def channel_from_user(user: dict) -> Channel | None:
+    stream = user.get("stream")
+    if not stream:
+        return None
+    game = dig(user, "broadcastSettings", "game") or {}
+    return Channel(id=str(user.get("id", "")), login=user.get("login", ""),
+                   display_name=user.get("displayName", ""), game_id=str(game.get("id", "")),
+                   game_name=game.get("displayName") or game.get("name", ""),
+                   viewers=int(stream.get("viewersCount") or 0), stream_id=str(stream.get("id", "")))
+
+
+def parse_campaign(data: dict, claimed_benefits: dict | None = None) -> Campaign:
+    claimed_benefits = claimed_benefits or {}
+    game = data.get("game") or {}
+    starts = parse_time(data.get("startAt"))
+    ends = parse_time(data.get("endAt"))
+    allow = data.get("allow") or {}
+    channels = []
+    if allow.get("channels") and allow.get("isEnabled", True):
+        channels = [c.get("name") or c.get("login") for c in allow["channels"] if c.get("name") or c.get("login")]
+    drops = []
+    for d in data.get("timeBasedDrops") or []:
+        me = d.get("self") or {}
+        benefits = [e.get("benefit") or {} for e in d.get("benefitEdges") or []]
+        name = ", ".join(b.get("name", "?") for b in benefits) or d.get("name", "Mystery box")
+        required = float(d.get("requiredMinutesWatched") or 0)
+        current = float(me.get("currentMinutesWatched") or 0)
+        claim_id = me.get("dropInstanceID")
+        is_claimed = bool(me.get("isClaimed"))
+        if not me and benefits and all(b.get("id") in claimed_benefits and
+                                       claimed_benefits[b["id"]] >= starts for b in benefits):
+            # campaign vanished from "in progress" because we already finished it
+            is_claimed = True
+            current = required
+        drops.append(Drop(
+            id=str(d["id"]), name=name, required_minutes=required, current_minutes=current,
+            claimed=is_claimed, claimable=bool(claim_id) and not is_claimed, claim_ref=claim_id,
+            starts_at=parse_time(d.get("startAt"), starts), ends_at=parse_time(d.get("endAt"), ends),
+            preconditions=[str(p["id"]) for p in d.get("preconditionDrops") or [] if p.get("id")]))
+    linked = bool(dig(data, "self", "isAccountConnected", default=True))
+    return Campaign(platform="twitch", id=str(data["id"]), name=data.get("name", "?"),
+                    game_id=str(game.get("id", "")), game_name=game.get("displayName") or game.get("name", "?"),
+                    game_slug=game.get("slug", ""), starts_at=starts, ends_at=ends, linked=linked,
+                    link_url=data.get("accountLinkURL", ""), channels=channels, drops=drops, raw=data)

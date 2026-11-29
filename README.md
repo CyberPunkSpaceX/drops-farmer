@@ -1,0 +1,194 @@
+# Drops Farmer (Twitch + Kick)
+
+> *Watching streams so you don't have to. Your eyes have suffered enough.*
+
+A small Python CLI that mines **Twitch Drops** and **Kick Drops** on autopilot:
+
+- Finds active drop campaigns for your account on both platforms.
+- Picks the best one (your priority list first, then whatever ends soonest).
+- "Watches" an eligible live channel **without downloading video**.
+- Notices when a streamer goes offline or switches games and hops to another channel.
+- Notices when a channel isn't giving progress and ditches it.
+- **Auto-claims** every drop the moment it's ready (optionally pinging Discord).
+
+## ⚠️ The fine print, in the big print
+
+Automated watching probably breaks the Twitch and Kick Terms of Service, which
+generally say you shouldn't use bots or automation to inflate views or interact with
+the service. Accounts can be warned, banned, or lose their drops. You use this at your
+own risk, with your own accounts. The software comes with no warranty, no guarantees,
+and no sympathy. If your account gets banned, the farmer will be sad for about zero
+milliseconds.
+
+Both sites change their private APIs without telling anyone. When that happens, parts
+of this tool will break until someone updates them (see *When it breaks* below).
+
+## How it works
+
+| | Twitch | Kick |
+|---|---|---|
+| Login | Official device-code login (enter a code at twitch.tv/activate) | Your browser's `session_token` cookie |
+| Campaigns | Twitch GQL (`Inventory`, `ViewerDropsDashboard`, `DropCampaignDetails`) | `web.kick.com/api/v1/drops/campaigns` + `/drops/progress` |
+| Watching | HEAD requests on the lowest quality HLS chunks every ~20 s | Viewer websocket: handshake, ping every ~15 s, a "watch" event every minute |
+| Claiming | `DropsPage_ClaimDropRewards` | `POST /drops/claim` |
+| Channels | The campaign's allowed channels, or the game directory filtered to "Drops Enabled" | The campaign's channels, or live streams in the category |
+
+The Twitch approach is modelled on the open-source
+[TwitchDropsMiner](https://github.com/DevilXD/TwitchDropsMiner), and the Kick one on
+[KickAutoDrops](https://github.com/PBA4EVSKY/kickautodrops). Kick sits behind
+Cloudflare, so requests go out through `curl_cffi` dressed up as Chrome.
+
+One account per platform. Both platforms mine in parallel, since they don't share a
+watch limit.
+
+## Setup
+
+You need **Python 3.11+**.
+
+```bash
+# macOS / Linux
+./run.sh login twitch     # first run creates .venv and config.toml
+./run.sh login kick
+./run.sh                  # start mining
+```
+
+```bat
+:: Windows
+run.bat login twitch
+run.bat login kick
+run.bat
+```
+
+Or by hand:
+
+```bash
+python -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt
+cp config.example.toml config.toml
+python -m dropsfarmer login twitch
+python -m dropsfarmer login kick
+python -m dropsfarmer run
+```
+
+### Twitch login
+`login twitch` prints a code and opens `https://www.twitch.tv/activate`. Type the code
+there and you're done. The token is saved in `data/twitch.json`.
+
+**Link your game accounts** (Steam, Epic, Riot...) on the campaign's page, or Twitch
+will happily let you earn drops that go nowhere. The farmer skips unlinked campaigns
+by default and logs the link URL.
+
+### Kick login
+Kick has no app-style login, so you hand over a browser cookie:
+
+1. Log in at https://kick.com.
+2. Open DevTools (F12) > **Application** (Chrome) or **Storage** (Firefox) > **Cookies** > `https://kick.com`.
+3. Copy the value of **`session_token`**.
+4. Run `login kick` and paste it. (Or put it in `config.toml`, or point
+   `cookies_file` at a `cookies.txt` export.)
+
+That cookie **is** your Kick account. Don't paste it anywhere else. When Kick logs you
+out (it expires after a while), repeat the steps.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `run [twitch\|kick]` | Mine drops (default if you give no command) |
+| `login twitch\|kick` | Log in and save the token |
+| `logout twitch\|kick` | Forget the saved token |
+| `campaigns [twitch\|kick] [--all]` | List campaigns, your progress, and the mining order (`#1`, `#2`...) |
+| `claim [twitch\|kick]` | Claim everything that's ready, then exit |
+
+Add `-v` for debug logs and `-c path/to/config.toml` for a different config. Logs are
+also written to `data/farmer.log`.
+
+## Config
+
+Everything lives in `config.toml` (copied from `config.example.toml`). The highlights:
+
+```toml
+[twitch]
+priority = ["Rust", "Marvel Rivals"]   # exact game names, best first
+priority_only = false                  # true = ONLY these games
+exclude = ["Some Game I Hate"]
+channel_blacklist = ["that_one_guy"]
+
+[kick]
+priority = ["Rust"]
+
+[general]
+discord_webhook = "https://discord.com/api/webhooks/..."   # ping on claim
+```
+
+With an empty `priority`, the farmer mines every campaign you're eligible for, ending
+soonest first. Drops that can't be finished before their campaign ends are skipped.
+
+## Docker / Docker Swarm
+
+Every push to `main` builds `ghcr.io/cyberpunkspacex/drops-farmer:latest` (plus a
+`sha-xxxxxxx` tag) through GitHub Actions. The container runs headless and serves a
+small **status page on port 8089**: what it's watching, campaign progress, recent claims,
+and the **Twitch login code** when it needs one. JSON lives at `/api/status`.
+
+Saved logins and logs live in the `/data` volume. That's a local volume (SQLite-style
+rule: never Gluster), so the stack pins the service to one node via `DF_NODE`.
+
+First deploy:
+
+```bash
+# 1. Kick token as a swarm secret. Paste the token, press Enter, then Ctrl+D.
+#    (No Kick? Paste the word "none". The Kick side will just complain and nap.)
+docker secret create dropsfarmer_kick_session_token -
+
+# 2. Deploy, pinned to the node that owns the volume
+DF_NODE=CP-DOCKER-SWARM-01 docker stack deploy --with-registry-auth \
+  -c deploy/drops-farmer-stack.yml drops-farmer
+
+# 3. Twitch login: open the status page (http://<node>:8089/) or the logs,
+#    go to twitch.tv/activate and type the code shown there. Done once; the token is saved.
+docker service logs -f drops-farmer_farmer
+```
+
+New Kick token later (they expire): create a new secret, then swap it in:
+
+```bash
+docker secret create dropsfarmer_kick_session_token_v2 -
+docker service update --secret-rm dropsfarmer_kick_session_token \
+  --secret-add source=dropsfarmer_kick_session_token_v2,target=dropsfarmer_kick_session_token \
+  drops-farmer_farmer
+```
+
+To change settings (priority games, Discord webhook...), copy `deploy/config.docker.toml`,
+edit it, and mount it over `/app/config.toml` as a docker config.
+
+`deploy/backup.sh` tars the data volume to `/mnt/gluster/backups/drops-farmer` and keeps 14 days.
+
+## When it breaks
+
+- **Twitch: "GQL hash ... is outdated".** Twitch rotated a persisted query. Find the
+  new hash (TwitchDropsMiner's `constants.py` usually has it within days, or copy it from
+  your browser's devtools Network tab on twitch.tv/drops) and put it in `config.toml`:
+  ```toml
+  [twitch.gql_hashes]
+  Inventory = "new-hash-here"
+  ```
+  Keys: `Inventory`, `Campaigns`, `CampaignDetails`, `CurrentDrop`, `ClaimDrop`,
+  `GetStreamInfo`, `PlaybackAccessToken`, `GameDirectory`.
+- **Kick: 401/419 or "session expired".** Grab a fresh `session_token` and run `login kick`.
+- **Kick: "HTML page instead of JSON (Cloudflare challenge?)".** Cloudflare's having a
+  day. Update curl_cffi (`pip install -U curl_cffi`), wait it out, or use a different network.
+- **No progress on a channel.** The farmer gives up on a channel after `stall_minutes` with
+  no progress and blacklists it for an hour. If *every* channel stalls, check that the
+  campaign's game account is linked.
+
+## Tests
+
+```bash
+pip install pytest
+python -m pytest
+```
+
+The tests cover parsing, campaign ranking, and the watch/switch/claim loop against a
+fake platform. They don't touch the real sites, which is wise, since the real sites
+bite.

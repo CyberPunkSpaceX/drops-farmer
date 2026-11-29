@@ -1,0 +1,38 @@
+# Drops Farmer on Docker Swarm.
+# Deploy:  DF_NODE=<node hostname> docker stack deploy --with-registry-auth -c drops-farmer-stack.yml drops-farmer
+# Needs the external secret `dropsfarmer_kick_session_token` (see README "Docker Swarm").
+version: "3.8"
+
+services:
+  farmer:
+    image: ghcr.io/cyberpunkspacex/drops-farmer:latest
+    volumes:
+      - dropsfarmer_data:/data          # tokens + logs. Local volume, so the service is pinned.
+    secrets:
+      - dropsfarmer_kick_session_token
+    ports:
+      - target: 8089
+        published: 8089
+        protocol: tcp
+        mode: ingress
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.hostname == ${DF_NODE}
+      restart_policy:
+        condition: any
+        delay: 30s
+      update_config:
+        order: stop-first               # never two farmers on one account/volume
+      resources:
+        limits:
+          memory: 256M
+
+volumes:
+  dropsfarmer_data:
+    driver: local
+
+secrets:
+  dropsfarmer_kick_session_token:
+    external: true

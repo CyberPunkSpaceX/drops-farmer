@@ -1,0 +1,243 @@
+"""Command line entry point. `python -m dropsfarmer --help` for the menu."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import os
+import signal
+import sys
+from logging.handlers import RotatingFileHandler
+
+from . import __version__
+from .config import Config, Store, load_config
+from .engine import Farmer, Notifier, Platform, claimable, rank_campaigns
+from .http import Http
+from .status import Status, serve
+from .util import fmt_minutes, now
+
+BANNER = r"""
+   ___                    ___
+  |   \ _ _ ___ _ __ ___ | __|_ _ _ _ _ __  ___ _ _
+  | |) | '_/ _ \ '_ (_-< | _/ _` | '_| '  \/ -_) '_|
+  |___/|_| \___/ .__/__/ |_|\__,_|_| |_|_|_\___|_|
+               |_|        Twitch + Kick   v{v}
+   "Watching streams so you don't have to."
+"""
+
+
+class ColorFormatter(logging.Formatter):
+    COLORS = {"DEBUG": "\033[90m", "INFO": "\033[0m", "WARNING": "\033[33m",
+              "ERROR": "\033[31m", "CRITICAL": "\033[41m"}
+    TAGS = {"twitch": "\033[35m[twitch]\033[0m", "kick": "\033[32m[kick]\033[0m"}
+
+    def __init__(self, color: bool):
+        super().__init__("%(asctime)s %(message)s", datefmt="%H:%M:%S")
+        self.color = color
+
+    def format(self, record: logging.LogRecord) -> str:
+        platform = record.name.split(".")[1] if record.name.count(".") >= 1 else ""
+        tag = f"[{platform}]" if platform in ("twitch", "kick") else ""
+        if self.color and tag:
+            tag = self.TAGS[platform]
+        msg = super().format(record)
+        if tag:
+            head, _, rest = msg.partition(" ")
+            msg = f"{head} {tag} {rest}"
+        if self.color and record.levelname in self.COLORS:
+            msg = f"{self.COLORS[record.levelname]}{msg}\033[0m"
+        return msg
+
+
+def setup_logging(config: Config, verbose: bool) -> None:
+    level = logging.DEBUG if verbose else getattr(logging, config.log_level, logging.INFO)
+    root = logging.getLogger("dropsfarmer")
+    root.setLevel(logging.DEBUG)
+    root.handlers.clear()
+    console = logging.StreamHandler(sys.stdout)
+    console.setLevel(level)
+    console.setFormatter(ColorFormatter(sys.stdout.isatty() and os.environ.get("NO_COLOR") is None))
+    root.addHandler(console)
+    try:
+        config.data_dir.mkdir(parents=True, exist_ok=True)
+        fh = RotatingFileHandler(config.data_dir / "farmer.log", maxBytes=2_000_000, backupCount=3,
+                                 encoding="utf-8")
+        fh.setLevel(logging.DEBUG)
+        fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s"))
+        root.addHandler(fh)
+    except OSError:
+        pass
+
+
+def make_platforms(config: Config, which: str | None) -> list[Platform]:
+    store = Store(config.data_dir)
+    out: list[Platform] = []
+    if which in (None, "twitch") and (config.twitch.enabled or which == "twitch"):
+        from .twitch import TwitchPlatform
+        out.append(TwitchPlatform(config.twitch, config, store))
+    if which in (None, "kick") and (config.kick.enabled or which == "kick"):
+        from .kick import KickPlatform
+        out.append(KickPlatform(config.kick, config, store))
+    return out
+
+
+def _pcfg(config: Config, p: Platform):
+    return config.twitch if p.name == "twitch" else config.kick
+
+
+async def cmd_run(config: Config, which: str | None) -> int:
+    platforms = make_platforms(config, which)
+    if not platforms:
+        print("Both platforms are disabled in config. A farmer with no mine. Bold.")
+        return 1
+    hook_http = Http(proxy=config.proxy)
+    notifier = Notifier(config.discord_webhook, hook_http) if config.discord_webhook else None
+    status = Status()
+    server = None
+    if config.status_port:
+        server = await serve(status, config.status_port)
+    farmers = [Farmer(p, _pcfg(config, p), config, notifier, status) for p in platforms]
+    interactive = sys.stdin.isatty()
+    if interactive:
+        # log in one at a time so terminal prompts don't trample each other
+        ready = []
+        for m in farmers:
+            try:
+                await m.p.login(interactive=True)
+                ready.append(m)
+            except Exception as exc:
+                logging.getLogger("dropsfarmer").error("%s login failed: %s", m.p.name, exc)
+                await m.p.close()
+        farmers = ready
+        if not farmers:
+            return 1
+    # headless (Docker): each farmer logs in on its own and retries; the status page shows prompts
+
+    loop = asyncio.get_running_loop()
+
+    def _stop(*_: object) -> None:
+        logging.getLogger("dropsfarmer").info("Shutting down. The streams will miss you (they won't).")
+        for m in farmers:
+            m.stop.set()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, _stop)
+        except (NotImplementedError, RuntimeError):  # Windows
+            pass
+    try:
+        results = await asyncio.gather(*(m.run(interactive=False) for m in farmers), return_exceptions=True)
+        for m, r in zip(farmers, results):
+            if isinstance(r, Exception):
+                logging.getLogger("dropsfarmer").error("%s farmer died: %s", m.p.name, r)
+    finally:
+        await hook_http.close()
+        if server is not None:
+            server.close()
+    return 0
+
+
+async def cmd_login(config: Config, which: str) -> int:
+    for p in make_platforms(config, which):
+        try:
+            name = await p.login(interactive=True)
+            print(f"{p.name}: logged in as {name}")
+        finally:
+            await p.close()
+    return 0
+
+
+async def cmd_logout(config: Config, which: str) -> int:
+    for p in make_platforms(config, which):
+        p.logout()  # type: ignore[attr-defined]
+        print(f"{p.name}: saved login deleted.")
+        await p.close()
+    return 0
+
+
+async def cmd_campaigns(config: Config, which: str | None, show_all: bool) -> int:
+    for p in make_platforms(config, which):
+        try:
+            await p.login(interactive=False)
+            campaigns = await p.fetch_campaigns()
+        except Exception as exc:
+            print(f"[{p.name}] failed: {exc}")
+            await p.close()
+            continue
+        pcfg = _pcfg(config, p)
+        ranked = rank_campaigns(campaigns, pcfg)
+        ranked_ids = {c.id: i for i, c in enumerate(ranked)}
+        shown = campaigns if show_all else [c for c in campaigns if c.active()]
+        shown.sort(key=lambda c: (ranked_ids.get(c.id, 10_000), c.ends_at))
+        print(f"\n=== {p.name.upper()} : {len(shown)} campaign(s) ===")
+        for c in shown:
+            mark = f"#{ranked_ids[c.id] + 1}" if c.id in ranked_ids else "  -"
+            left = (c.ends_at - now()).total_seconds() / 60
+            link = "" if c.linked else "  [NOT LINKED]"
+            print(f"{mark:>4} {c.game_name} :: {c.name}  (ends in {fmt_minutes(left)}){link}")
+            for d in c.drops:
+                state = "claimed" if d.claimed else ("READY TO CLAIM" if d.claimable else
+                                                     f"{fmt_minutes(d.current_minutes)}/{fmt_minutes(d.required_minutes)}")
+                print(f"        - {d.name}: {state}")
+        await p.close()
+    return 0
+
+
+async def cmd_claim(config: Config, which: str | None) -> int:
+    for p in make_platforms(config, which):
+        try:
+            await p.login(interactive=False)
+            m = Farmer(p, _pcfg(config, p), config)
+            m.campaigns = await p.fetch_campaigns()
+            pending = claimable(m.campaigns)
+            n = await m.claim_all()
+            print(f"[{p.name}] claimed {n} of {len(pending)} ready drop(s).")
+        except Exception as exc:
+            print(f"[{p.name}] failed: {exc}")
+        finally:
+            await p.close()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="dropsfarmer", description="Twitch + Kick drops farmer with auto-claim.")
+    ap.add_argument("-c", "--config", default="config.toml", help="path to config.toml")
+    ap.add_argument("-v", "--verbose", action="store_true", help="debug logging")
+    sub = ap.add_subparsers(dest="cmd")
+    r = sub.add_parser("run", help="mine drops (default)")
+    r.add_argument("platform", nargs="?", choices=["twitch", "kick"], help="only this platform")
+    li = sub.add_parser("login", help="log in and save the token")
+    li.add_argument("platform", choices=["twitch", "kick"])
+    lo = sub.add_parser("logout", help="forget a saved login")
+    lo.add_argument("platform", choices=["twitch", "kick"])
+    c = sub.add_parser("campaigns", help="list campaigns, progress and what would be mined")
+    c.add_argument("platform", nargs="?", choices=["twitch", "kick"])
+    c.add_argument("--all", action="store_true", help="include upcoming campaigns")
+    cl = sub.add_parser("claim", help="claim everything that's ready, then exit")
+    cl.add_argument("platform", nargs="?", choices=["twitch", "kick"])
+    args = ap.parse_args(argv)
+
+    try:
+        config = load_config(args.config)
+    except Exception as exc:
+        print(f"Config error: {exc}")
+        return 2
+    setup_logging(config, args.verbose)
+    cmd = args.cmd or "run"
+    if cmd == "run":
+        print(BANNER.format(v=__version__))
+    if sys.platform == "win32" and sys.version_info < (3, 14):
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())  # curl_cffi needs it
+    coro = {
+        "run": lambda: cmd_run(config, getattr(args, "platform", None)),
+        "login": lambda: cmd_login(config, args.platform),
+        "logout": lambda: cmd_logout(config, args.platform),
+        "campaigns": lambda: cmd_campaigns(config, args.platform, args.all),
+        "claim": lambda: cmd_claim(config, args.platform),
+    }[cmd]
+    try:
+        return asyncio.run(coro())
+    except KeyboardInterrupt:
+        print("\nInterrupted. Your drops will wait. Probably.")
+        return 130
