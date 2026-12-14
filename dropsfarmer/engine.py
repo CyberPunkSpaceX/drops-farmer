@@ -249,6 +249,10 @@ class Farmer:
         self.wake = asyncio.Event()   # set when new credentials arrive (e.g. from the login page)
         self.games = games            # GameSettings from the /games page, or None
         self.reselect = asyncio.Event()   # set when game picks change or "refresh now" is pressed
+        # (channel login, last progress value, monotonic time it last moved). Kept across
+        # watch() calls: those end every refresh_minutes, which is shorter than stall_minutes,
+        # so a per-call tracker could never notice a channel that stopped paying out.
+        self._stall: tuple[str, float, float] | None = None
 
     def pcfg(self) -> PlatformConfig:
         """This account's settings with the /games page picks applied."""
@@ -485,8 +489,8 @@ class Farmer:
         started = time.monotonic()
         last_check = started
         last_probe = started
-        last_progress_at = started
-        last_progress_val: float | None = None
+        if self._stall is None or self._stall[0] != channel.login:
+            self._stall = None
         failures = 0
         # leave the inner loop at the next refresh, or when the drop should be done
         deadline = started + min(self.config.refresh_minutes * 60, drop.remaining_minutes * 60 + 90)
@@ -530,19 +534,25 @@ class Farmer:
                     value = None
                 if value is not None:
                     publish()
-                    if last_progress_val is None or value > last_progress_val + 1e-6:
-                        if last_progress_val is not None:
+                    if self._stall is None or value > self._stall[1] + 1e-6:
+                        if self._stall is not None:
                             self.log.info("⛏  %s: +%s on '%s' (at %s).", channel.name,
-                                          fmt_minutes(value - last_progress_val), campaign.name,
+                                          fmt_minutes(value - self._stall[1]), campaign.name,
                                           fmt_minutes(value))
-                        last_progress_val = value
-                        last_progress_at = t
-                    elif t - last_progress_at >= self.config.stall_minutes * 60:
+                        self._stall = (channel.login, value, t)
+                    elif t - self._stall[2] >= self.config.stall_minutes * 60:
                         self.log.warning("No progress on %s for %s. Either drops aren't enabled "
                                          "there or the platform is ghosting us. Switching.",
                                          channel.name, fmt_minutes(self.config.stall_minutes))
+                        self._stall = None
                         await self._drop_channel(minutes=60)
                         return
+                # earned something? claim it now: Twitch won't start the next drop until we do
+                if claimable(self.campaigns) or drop.done:
+                    if await self.claim_all():
+                        self._publish_campaigns()
+                    if drop.done:
+                        return   # re-choose: next drop, or a better campaign
 
             if self.reselect.is_set():
                 self.log.info("Game picks changed (or a refresh was asked for). Re-choosing...")

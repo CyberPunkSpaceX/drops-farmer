@@ -126,6 +126,7 @@ class TwitchPlatform(Platform):
         self.login_name: str = state.get("login", "")
         self._stream_url: str | None = None
         self._watching: Channel | None = None
+        self._campaigns: list[Campaign] = []
 
     # ------------------------------------------------------------------ auth
     def _auth_headers(self) -> dict[str, str]:
@@ -264,12 +265,18 @@ class TwitchPlatform(Platform):
     # ------------------------------------------------------------------ campaigns
     async def fetch_campaigns(self) -> list[Campaign]:
         inv = await self.gql(self.op("Inventory"))
+        if dig(inv, "data", "currentUser") is None:
+            raise GQLError("Twitch answered the inventory query without a user (login half-dead "
+                           f"or query changed): {str(inv)[:300]}")
         inventory = dig(inv, "data", "currentUser", "inventory", default={}) or {}
         in_progress = {c["id"]: c for c in inventory.get("dropCampaignsInProgress") or []}
         claimed_benefits = {b["id"]: parse_time(b.get("lastAwardedAt"))
                             for b in inventory.get("gameEventDrops") or [] if b.get("id")}
 
         dash = await self.gql(self.op("Campaigns"))
+        if dig(dash, "data", "currentUser") is None:
+            raise GQLError("Twitch answered the campaigns query without a user (login half-dead "
+                           f"or query changed): {str(dash)[:300]}")
         available = {c["id"]: c for c in dig(dash, "data", "currentUser", "dropCampaigns", default=[]) or []
                      if c.get("status") in ("ACTIVE", "UPCOMING")}
 
@@ -286,9 +293,13 @@ class TwitchPlatform(Platform):
         for cid in set(available) | set(in_progress):
             merged = deep_merge(in_progress.get(cid, {}), deep_merge(details.get(cid, {}), available.get(cid, {})))
             try:
-                campaigns.append(parse_campaign(merged, claimed_benefits))
+                campaigns.append(parse_campaign(merged, claimed_benefits, self.user_id))
             except (KeyError, TypeError) as exc:
                 log.debug("Skipping weird campaign %s: %s", cid, exc)
+        if not campaigns and (in_progress or available):
+            log.warning("Twitch listed %d campaign(s) but none could be read. The response "
+                        "format probably changed.", len(set(available) | set(in_progress)))
+        self._campaigns = campaigns
         return campaigns
 
     async def claim(self, campaign: Campaign, drop: Drop) -> bool:
@@ -296,7 +307,10 @@ class TwitchPlatform(Platform):
             return False
         resp = await self.gql(self.op("ClaimDrop", {"input": {"dropInstanceID": drop.claim_ref}}))
         status = dig(resp, "data", "claimDropRewards", "status")
-        return status in ("ELIGIBLE_FOR_ALL", "DROP_INSTANCE_ALREADY_CLAIMED")
+        if status not in ("ELIGIBLE_FOR_ALL", "DROP_INSTANCE_ALREADY_CLAIMED"):
+            log.warning("Twitch refused the claim of '%s' (status %s).", drop.name, status)
+            return False
+        return True
 
     # ------------------------------------------------------------------ channels
     async def _stream_info(self, logins: list[str]) -> dict[str, dict]:
@@ -398,13 +412,24 @@ class TwitchPlatform(Platform):
     async def probe_progress(self, channel: Channel, campaign: Campaign) -> float | None:
         resp = await self.gql(self.op("CurrentDrop", {"channelID": channel.id}))
         session = dig(resp, "data", "currentUser", "dropCurrentSession")
+        pool = [campaign] + [c for c in self._campaigns if c.id != campaign.id]
         if session:
-            drop = campaign.drop(str(session.get("dropID")))
-            if drop is not None:
+            drop_id = str(session.get("dropID"))
+            owner = next((c for c in pool if c.drop(drop_id) is not None), None)
+            if owner is not None:
+                drop = owner.drop(drop_id)
                 drop.current_minutes = float(session.get("currentMinutesWatched") or 0)
                 if session.get("requiredMinutesWatched"):
                     drop.required_minutes = float(session["requiredMinutesWatched"])
-        return campaign.minutes_total
+                if owner is not campaign:
+                    log.debug("Twitch is counting %s toward '%s', not '%s'.",
+                              channel.login, owner.name, campaign.name)
+                if not drop.claimed and not drop.claim_ref and drop.remaining_minutes <= 0 \
+                        and self.user_id:
+                    drop.claim_ref = make_claim_id(self.user_id, owner.id, drop.id)
+                    drop.claimable = True
+        # progress anywhere counts: Twitch picks which eligible campaign a channel feeds
+        return sum(c.minutes_total for c in pool)
 
     async def close(self) -> None:
         await self.stop_watching()
@@ -424,7 +449,13 @@ def channel_from_user(user: dict) -> Channel | None:
                    viewers=int(stream.get("viewersCount") or 0), stream_id=str(stream.get("id", "")))
 
 
-def parse_campaign(data: dict, claimed_benefits: dict | None = None) -> Campaign:
+def make_claim_id(user_id: str, campaign_id: str, drop_id: str) -> str:
+    """Twitch stopped handing out dropInstanceID in the inventory; the claim id is just
+    UserID#CampaignID#DropID (same trick TwitchDropsMiner uses)."""
+    return f"{user_id}#{campaign_id}#{drop_id}"
+
+
+def parse_campaign(data: dict, claimed_benefits: dict | None = None, user_id: str = "") -> Campaign:
     claimed_benefits = claimed_benefits or {}
     game = data.get("game") or {}
     starts = parse_time(data.get("startAt"))
@@ -447,6 +478,9 @@ def parse_campaign(data: dict, claimed_benefits: dict | None = None) -> Campaign
             # campaign vanished from "in progress" because we already finished it
             is_claimed = True
             current = required
+        if not claim_id and not is_claimed and user_id and required > 0 and current >= required:
+            # earned, but Twitch didn't give us an instance id: make one, or it rots unclaimed
+            claim_id = make_claim_id(user_id, str(data["id"]), str(d["id"]))
         drops.append(Drop(
             id=str(d["id"]), name=name, required_minutes=required, current_minutes=current,
             claimed=is_claimed, claimable=bool(claim_id) and not is_claimed, claim_ref=claim_id,
