@@ -72,6 +72,78 @@ def test_twitch_claimed_benefits_mark_finished_campaign():
     assert c.drops[0].claimed
 
 
+def test_twitch_earned_drop_without_instance_id_gets_claim_id():
+    # Twitch stopped sending dropInstanceID: an earned drop must still become claimable
+    c = twitch.parse_campaign(twitch_campaign(minutes=60), user_id="42")
+    d = c.drops[0]
+    assert d.claimable and d.claim_ref == "42#camp1#d1"
+    # not earned yet -> nothing to claim
+    c = twitch.parse_campaign(twitch_campaign(minutes=59), user_id="42")
+    assert not c.drops[0].claimable and c.drops[0].claim_ref is None
+    # already claimed -> leave it alone
+    c = twitch.parse_campaign(twitch_campaign(minutes=60, claimed=True), user_id="42")
+    assert not c.drops[0].claimable
+
+
+def test_twitch_probe_credits_the_campaign_twitch_is_counting(tmp_path):
+    p = twitch.TwitchPlatform(PlatformConfig(), Config(data_dir=tmp_path), Store(tmp_path))
+    p.user_id = "42"
+    chosen = twitch.parse_campaign(twitch_campaign(minutes=10), user_id="42")
+    other_data = twitch_campaign(minutes=0)
+    other_data["id"] = "camp2"
+    for d in other_data["timeBasedDrops"]:
+        d["id"] = "x" + d["id"]
+    other = twitch.parse_campaign(other_data, user_id="42")
+    p._campaigns = [chosen, other]
+
+    async def fake_gql(op):
+        return {"data": {"currentUser": {"dropCurrentSession": {
+            "dropID": "xd1", "currentMinutesWatched": 60, "requiredMinutesWatched": 60}}}}
+    p.gql = fake_gql
+    ch = Channel(id="9", login="junin")
+    total = asyncio.run(p.probe_progress(ch, chosen))
+    assert total == 70          # progress anywhere counts, so no false "stall"
+    od = other.drop("xd1")
+    assert od.current_minutes == 60 and od.claimable and od.claim_ref == "42#camp2#xd1"
+    asyncio.run(p.http.close())
+
+
+def test_twitch_discovers_campaigns_when_dashboard_is_hidden(tmp_path):
+    p = twitch.TwitchPlatform(PlatformConfig(), Config(data_dir=tmp_path), Store(tmp_path))
+    p.user_id = "42"
+    p.discovery_games = ["Rust"]
+    camp = twitch_campaign(minutes=0)
+    camp.pop("self"); camp.pop("allow")
+    for d in camp["timeBasedDrops"]:
+        d.pop("self", None)
+    seen = []
+
+    async def fake_gql(ops):
+        if isinstance(ops, list):
+            seen.extend(o["operationName"] for o in ops)
+            return [{"data": {"channel": {"id": o["variables"]["channelID"],
+                                          "viewerDropCampaigns": [camp] if o["variables"]["channelID"] == "7" else []}}}
+                    for o in ops]
+        name = ops["operationName"]
+        seen.append(name)
+        if name == "Inventory":
+            return {"data": {"currentUser": {"inventory": {"dropCampaignsInProgress": [], "gameEventDrops": []}}}}
+        if name == "ViewerDropsDashboard":
+            return {"data": {"currentUser": {"id": "42", "dropCampaigns": None}}}
+        if name == "DirectoryPage_Game":
+            assert ops["variables"]["slug"] == "rust"
+            return {"data": {"game": {"streams": {"edges": [
+                {"node": {"broadcaster": {"id": "7", "login": "junin"}}},
+                {"node": {"broadcaster": {"id": "8", "login": "nodrops"}}}]}}}}
+        raise AssertionError(name)
+    p.gql = fake_gql
+    campaigns = asyncio.run(p.fetch_campaigns())
+    assert [c.name for c in campaigns] == ["Winter Loot"]
+    assert campaigns[0].channels == ["junin"] and campaigns[0].active()
+    assert "DropCampaignDetails" not in seen   # gated too; don't waste calls
+    asyncio.run(p.http.close())
+
+
 def test_twitch_op_hash_override():
     cfg = PlatformConfig(extra={"gql_hashes": {"Inventory": "deadbeef"}})
     p = twitch.TwitchPlatform(cfg, Config(data_dir=Path("/nonexistent-dropsfarmer")), Store(Path("/nonexistent-dropsfarmer")))
