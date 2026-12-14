@@ -108,6 +108,42 @@ def test_twitch_probe_credits_the_campaign_twitch_is_counting(tmp_path):
     asyncio.run(p.http.close())
 
 
+def test_twitch_discovers_campaigns_when_dashboard_is_hidden(tmp_path):
+    p = twitch.TwitchPlatform(PlatformConfig(), Config(data_dir=tmp_path), Store(tmp_path))
+    p.user_id = "42"
+    p.discovery_games = ["Rust"]
+    camp = twitch_campaign(minutes=0)
+    camp.pop("self"); camp.pop("allow")
+    for d in camp["timeBasedDrops"]:
+        d.pop("self", None)
+    seen = []
+
+    async def fake_gql(ops):
+        if isinstance(ops, list):
+            seen.extend(o["operationName"] for o in ops)
+            return [{"data": {"channel": {"id": o["variables"]["channelID"],
+                                          "viewerDropCampaigns": [camp] if o["variables"]["channelID"] == "7" else []}}}
+                    for o in ops]
+        name = ops["operationName"]
+        seen.append(name)
+        if name == "Inventory":
+            return {"data": {"currentUser": {"inventory": {"dropCampaignsInProgress": [], "gameEventDrops": []}}}}
+        if name == "ViewerDropsDashboard":
+            return {"data": {"currentUser": {"id": "42", "dropCampaigns": None}}}
+        if name == "DirectoryPage_Game":
+            assert ops["variables"]["slug"] == "rust"
+            return {"data": {"game": {"streams": {"edges": [
+                {"node": {"broadcaster": {"id": "7", "login": "junin"}}},
+                {"node": {"broadcaster": {"id": "8", "login": "nodrops"}}}]}}}}
+        raise AssertionError(name)
+    p.gql = fake_gql
+    campaigns = asyncio.run(p.fetch_campaigns())
+    assert [c.name for c in campaigns] == ["Winter Loot"]
+    assert campaigns[0].channels == ["junin"] and campaigns[0].active()
+    assert "DropCampaignDetails" not in seen   # gated too; don't waste calls
+    asyncio.run(p.http.close())
+
+
 def test_twitch_op_hash_override():
     cfg = PlatformConfig(extra={"gql_hashes": {"Inventory": "deadbeef"}})
     p = twitch.TwitchPlatform(cfg, Config(data_dir=Path("/nonexistent-dropsfarmer")), Store(Path("/nonexistent-dropsfarmer")))

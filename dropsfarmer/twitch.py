@@ -16,7 +16,7 @@ import re
 import secrets
 import sys
 import webbrowser
-from typing import Any
+from typing import Any, Iterable
 
 from .config import Config, PlatformConfig, Store
 from .engine import Campaign, Channel, Drop, LoginRequired, Platform, shuffle_top
@@ -71,6 +71,10 @@ GQL_OPS: dict[str, tuple[str, str, dict[str, Any]]] = {
     "PlaybackAccessToken": ("PlaybackAccessToken", "ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9",
                             {"isLive": True, "isVod": False, "login": "", "platform": "web",
                              "playerType": "site", "vodID": ""}),
+    # what a live channel can earn right now; still answers TV logins after Twitch hid the dashboard
+    "AvailableDrops": ("DropsHighlightService_AvailableDrops",
+                       "782dad0f032942260171d2d80a654f88bdd0c5a9dddc392e9bc92218a0f42d20",
+                       {"channelID": ""}),
     "GameDirectory": ("DirectoryPage_Game", "86bcceb4e8b1a51256ff8eed8bd8aae4acacf80d737efe904f84f3aeadf8cafd",
                       {"limit": 30, "slug": "", "imageWidth": 50, "includeCostreaming": False,
                        "options": {"broadcasterLanguages": [], "freeformTags": None,
@@ -127,6 +131,8 @@ class TwitchPlatform(Platform):
         self._stream_url: str | None = None
         self._watching: Channel | None = None
         self._campaigns: list[Campaign] = []
+        self._discovery = False          # True while Twitch hides the drops dashboard from us
+        self._warned_discovery = False
 
     # ------------------------------------------------------------------ auth
     def _auth_headers(self) -> dict[str, str]:
@@ -277,11 +283,24 @@ class TwitchPlatform(Platform):
         if dig(dash, "data", "currentUser") is None:
             raise GQLError("Twitch answered the campaigns query without a user (login half-dead "
                            f"or query changed): {str(dash)[:300]}")
-        available = {c["id"]: c for c in dig(dash, "data", "currentUser", "dropCampaigns", default=[]) or []
-                     if c.get("status") in ("ACTIVE", "UPCOMING")}
+        listed = dig(dash, "data", "currentUser", "dropCampaigns")
+        available = {c["id"]: c for c in listed or [] if c.get("status") in ("ACTIVE", "UPCOMING")}
 
         details: dict[str, dict] = {}
-        for batch in chunked(list(available), 20):
+        self._discovery = listed is None
+        if self._discovery:
+            # Twitch now answers dropCampaigns: null (no error) to logins it doesn't trust, so
+            # the dashboard is blind. Ask the live channels of the games we want instead.
+            games = list(dict.fromkeys(list(self.discovery_games) + [
+                (c.get("game") or {}).get("displayName") or (c.get("game") or {}).get("name") or ""
+                for c in in_progress.values()]))
+            available = await self._discover(g for g in games if g)
+            if not self._warned_discovery:
+                self._warned_discovery = True
+                log.warning("Twitch is hiding the drops dashboard from this login, so campaigns are "
+                            "found by asking live channels of your picked games (%s). Found %d.",
+                            ", ".join(g for g in games if g) or "none picked", len(available))
+        for batch in chunked([] if self._discovery else list(available), 20):
             resp = await self.gql([self.op("CampaignDetails", {"channelLogin": str(self.user_id), "dropID": cid})
                                    for cid in batch])
             for r in resp:
@@ -301,6 +320,45 @@ class TwitchPlatform(Platform):
                         "format probably changed.", len(set(available) | set(in_progress)))
         self._campaigns = campaigns
         return campaigns
+
+    async def _discover(self, games: Iterable[str]) -> dict[str, dict]:
+        """Campaigns live channels of these games can progress, keyed by id, shaped like the
+        dashboard's (allow.channels = the channels they were seen on)."""
+        found: dict[str, dict] = {}
+        for game in games:
+            try:
+                resp = await self.gql(self.op("GameDirectory", {"slug": slugify(game), "limit": 30}))
+            except GQLError as exc:
+                log.debug("Directory lookup for %s failed: %s", game, exc)
+                continue
+            streams = {}
+            for edge in dig(resp, "data", "game", "streams", "edges", default=[]) or []:
+                b = (edge.get("node") or {}).get("broadcaster") or {}
+                if b.get("id") and b.get("login"):
+                    streams[str(b["id"])] = b["login"]
+            for batch in chunked(list(streams), 20):
+                try:
+                    answers = await self.gql([self.op("AvailableDrops", {"channelID": cid}) for cid in batch])
+                except GQLError as exc:
+                    log.debug("AvailableDrops failed: %s", exc)
+                    continue
+                for cid, r in zip(batch, answers):
+                    for camp in dig(r, "data", "channel", "viewerDropCampaigns", default=[]) or []:
+                        if not camp or not camp.get("id"):
+                            continue
+                        entry = found.setdefault(camp["id"], copy.deepcopy(camp))
+                        entry.setdefault("status", "ACTIVE")
+                        if not entry.get("startAt"):
+                            starts = [d.get("startAt") for d in camp.get("timeBasedDrops") or [] if d.get("startAt")]
+                            if starts:
+                                entry["startAt"] = min(starts, key=parse_time)
+                        allow = entry.setdefault("allow", {})
+                        allow["isEnabled"] = True
+                        names = allow.setdefault("channels", None) or []
+                        if not any(c.get("name") == streams[cid] for c in names):
+                            names.append({"id": cid, "name": streams[cid]})
+                        allow["channels"] = names
+        return found
 
     async def claim(self, campaign: Campaign, drop: Drop) -> bool:
         if not drop.claim_ref:
@@ -325,6 +383,10 @@ class TwitchPlatform(Platform):
 
     async def find_channels(self, campaign: Campaign) -> list[Channel]:
         channels: list[Channel] = []
+        if self._discovery and not campaign.channels:
+            # we don't know which channels feed it (dashboard hidden, not seen on a live channel):
+            # guessing means watching streams that don't count
+            return []
         if campaign.channels:
             infos = await self._stream_info(campaign.channels)
             for login, user in infos.items():

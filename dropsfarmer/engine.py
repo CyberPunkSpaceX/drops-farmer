@@ -122,6 +122,9 @@ class Platform(abc.ABC):
     # can login() finish without a terminal? (Twitch's device code can; Kick's paste prompt can't)
     headless_login: bool = False
     account: str = "default"
+    # games the farmer wants, set before each fetch_campaigns(): lets a platform go looking
+    # for campaigns itself when its campaign list is hidden
+    discovery_games: list[str] = []
 
     @property
     def key(self) -> str:
@@ -303,6 +306,8 @@ class Farmer:
         self.bad_channels[login.casefold()] = time.monotonic() + minutes * 60
 
     async def refresh(self) -> list[Campaign]:
+        cfg = self.pcfg()
+        self.p.discovery_games = [g for g in cfg.priority if cfg.wants_game(g)]
         self.campaigns = await self.p.fetch_campaigns()
         for c in self.campaigns:
             if c.active() and not c.linked and c.id not in self._warned_unlinked \
