@@ -109,3 +109,27 @@ class GameSettings:
         return replace(cfg, priority=list(entry.get("priority", [])),
                        priority_only=entry.get("mode") == "only",
                        exclude=list(entry.get("exclude", [])))
+
+
+class Skips:
+    """Campaigns you told the farmer to leave alone, stored as skips.json."""
+
+    STORE_KEY = "skips"
+    KEEP = 500
+
+    def __init__(self, store: Store):
+        self.store = store
+        self.data: dict[str, dict[str, Any]] = store.load(self.STORE_KEY)
+
+    def ids(self) -> set[str]:
+        return set(self.data)
+
+    def set(self, campaign_id: str, name: str = "", on: bool = True) -> None:
+        campaign_id = str(campaign_id or "").strip()[:200]
+        if not campaign_id:
+            raise ValueError("which campaign?")
+        self.data.pop(campaign_id, None)
+        if on:
+            self.data[campaign_id] = {"name": str(name)[:MAX_NAME]}
+            self.data = dict(list(self.data.items())[-self.KEEP:])   # oldest first out
+        self.store.save(self.STORE_KEY, self.data)

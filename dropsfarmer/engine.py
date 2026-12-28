@@ -10,7 +10,9 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
+from urllib.parse import quote
 
+from .alerts import Alert
 from .config import Config, PlatformConfig
 from .util import FAR_FUTURE, FAR_PAST, fmt_minutes, jitter, now, sleep_or_stop
 
@@ -29,6 +31,7 @@ class Drop:
     starts_at: datetime = FAR_PAST
     ends_at: datetime = FAR_FUTURE
     preconditions: list[str] = field(default_factory=list)
+    image: str = ""                  # picture of the loot, for the web pages
 
     @property
     def remaining_minutes(self) -> float:
@@ -195,8 +198,28 @@ def rank_campaigns(campaigns: list[Campaign], cfg: PlatformConfig,
     return sorted(picked, key=lambda c: (cfg.game_rank(c.game_name), c.ends_at, c.name))
 
 
+def channel_url(platform: str, login: str) -> str:
+    site = {"twitch": "https://www.twitch.tv", "kick": "https://kick.com"}.get(platform)
+    return f"{site}/{quote(login)}" if site else ""
+
+
+def campaign_links(c: Campaign) -> dict[str, str]:
+    """Where a human would go to watch for, or claim, this campaign."""
+    site = {"twitch": "https://www.twitch.tv", "kick": "https://kick.com"}.get(c.platform)
+    if not site:
+        return {"watch_url": "", "claim_url": ""}
+    if c.channels:
+        watch = f"{site}/{quote(c.channels[0])}"
+    elif c.game_slug:
+        watch = (f"{site}/directory/category/{quote(c.game_slug)}?filter=drops" if c.platform == "twitch"
+                 else f"{site}/category/{quote(c.game_slug)}")
+    else:
+        watch = site
+    return {"watch_url": watch, "claim_url": f"{site}/drops/inventory"}
+
+
 def inventory_rows(campaigns: list[Campaign], ranked: list[Campaign], cfg: PlatformConfig,
-                   at: datetime | None = None) -> list[dict[str, Any]]:
+                   at: datetime | None = None, skipped: set[str] | frozenset[str] = frozenset()) -> list[dict[str, Any]]:
     """Every current or upcoming campaign with per-drop progress, for the /inventory page."""
     at = at or now()
     order = {c.id: i for i, c in enumerate(ranked)}
@@ -209,6 +232,8 @@ def inventory_rows(campaigns: list[Campaign], ranked: list[Campaign], cfg: Platf
             state = "finished"
         if c.id in order:
             why = ""
+        elif c.id in skipped:
+            why = "skipped by you"
         elif state != "active":
             why = state
         elif not cfg.wants_game(c.game_name):
@@ -220,11 +245,12 @@ def inventory_rows(campaigns: list[Campaign], ranked: list[Campaign], cfg: Platf
         rows.append({
             "id": c.id, "game": c.game_name, "name": c.name, "state": state, "image": c.image,
             "linked": c.linked, "link_url": c.link_url, "rank": order.get(c.id), "skip_reason": why,
+            "picked": cfg.wants_game(c.game_name), "skipped": c.id in skipped, **campaign_links(c),
             "starts": c.starts_at.isoformat(timespec="minutes") if c.starts_at.year > 1971 else "",
             "ends": c.ends_at.isoformat(timespec="minutes") if c.ends_at.year < 9000 else "",
             "drops": [{"name": d.name, "minutes": round(d.current_minutes, 1),
                        "required": round(d.required_minutes, 1), "claimed": d.claimed,
-                       "claimable": d.claimable} for d in c.drops]})
+                       "claimable": d.claimable, "image": d.image} for d in c.drops]})
     rows.sort(key=lambda r: (r["rank"] if r["rank"] is not None else 10_000, r["state"] != "active", r["ends"] or "~"))
     return rows
 
@@ -237,13 +263,17 @@ def claimable(campaigns: list[Campaign]) -> list[tuple[Campaign, Drop]]:
 
 class Farmer:
     def __init__(self, platform: Platform, cfg: PlatformConfig, config: Config,
-                 notifier: "Notifier | None" = None, status: Any = None, games: Any = None):
+                 notifier: Any = None, status: Any = None, games: Any = None, skips: Any = None,
+                 seen: Any = None):
         self.p = platform
         self.status = status
         self.cfg = cfg
         self.config = config
         self.log = logging.getLogger(f"dropsfarmer.{platform.key}")
-        self.notifier = notifier
+        self.notifier = notifier      # alerts.Alerts, or None
+        self.skips = skips            # games.Skips, or None
+        self.seen = seen              # Store remembering which campaigns were already announced
+        self._login_alerted = False
         self.stop = asyncio.Event()
         self.campaigns: list[Campaign] = []
         self.bad_channels: dict[str, float] = {}   # login -> monotonic time it's banned until
@@ -280,18 +310,62 @@ class Farmer:
         if self.status is not None:
             self.status.set(self.p.key, **fields)
 
+    def _ranked(self, cfg: PlatformConfig) -> list[Campaign]:
+        skipped = self.skips.ids() if self.skips is not None else set()
+        return rank_campaigns([c for c in self.campaigns if c.id not in skipped], cfg)
+
+    def _alert(self, event: str, title: str, text: str, url: str = "", image: str = "") -> None:
+        if self.notifier is not None:
+            self.notifier.notify(Alert(event, title, text, url, image))
+
+    def _alert_login(self) -> None:
+        """Once per lost login, not on every retry."""
+        if not self._login_alerted:
+            self._login_alerted = True
+            self._alert("login", f"{self.p.key} needs you to log in",
+                        "The farmer lost its login and has stopped farming there. Open the farmer's "
+                        "Accounts page to log in again.")
+
+    def _announce_new(self) -> None:
+        """Alert about campaigns that just went live for picked games. The very first look at a
+        platform only takes notes, or you'd be told about every drop on the site at once."""
+        if self.seen is None or self.notifier is None:
+            return
+        cfg = self.pcfg()
+        data = self.seen.load("campaigns_seen")   # shared by all accounts on the platform
+        known = data.get(self.p.name)
+        skipped = self.skips.ids() if self.skips is not None else set()
+        live = [c for c in self.campaigns if c.active()]
+        fresh = [c for c in live if c.id not in (known or [])]
+        if not fresh:
+            return
+        data[self.p.name] = ((known or []) + [c.id for c in fresh])[-2000:]
+        self.seen.save("campaigns_seen", data)
+        if known is None:
+            return
+        for c in fresh:
+            if c.id in skipped or not cfg.wants_game(c.game_name) or cfg.game_rank(c.game_name) >= len(cfg.priority) \
+                    or all(d.claimed for d in c.drops):
+                continue
+            loot = "\n".join(f"• {d.name} ({fmt_minutes(d.required_minutes)})" for d in c.drops[:12])
+            link = "" if c.linked else f"\n\nLink your game account first: {c.link_url or 'see the campaign page'}"
+            self._alert("new_campaign", f"New {self.p.name.title()} drop: {c.game_name}",
+                        f"{c.name}\n{loot}{link}", campaign_links(c)["watch_url"],
+                        c.image.replace("{width}", "144").replace("{height}", "192"))
+
     def _publish_campaigns(self) -> None:
         if self.status is None:
             return
         cfg = self.pcfg()
         rows = []
-        ranked = rank_campaigns(self.campaigns, cfg)
+        ranked = self._ranked(cfg)
         for c in ranked:
             d = c.next_drop(skip_impossible=cfg.skip_impossible)
             rows.append({"game": c.game_name, "name": c.name,
                          "progress": f"{d.name}: {fmt_minutes(d.current_minutes)}/{fmt_minutes(d.required_minutes)}" if d else "-",
                          "ends": c.ends_at.strftime("%Y-%m-%d %H:%M UTC")})
-        self._st(campaigns=rows, inventory=inventory_rows(self.campaigns, ranked, cfg))
+        self._st(campaigns=rows, inventory=inventory_rows(
+            self.campaigns, ranked, cfg, skipped=self.skips.ids() if self.skips is not None else set()))
 
     def _is_bad(self, login: str) -> bool:
         until = self.bad_channels.get(login.casefold())
@@ -317,6 +391,7 @@ class Farmer:
                                  "or the loot goes straight to the void: %s",
                                  c.name, c.game_name, c.link_url or "(no link given)")
         await self.claim_all()
+        self._announce_new()
         self._publish_campaigns()
         return self.campaigns
 
@@ -335,10 +410,11 @@ class Farmer:
                 self.log.info("🎁 CLAIMED '%s' from %s (%s). Another trinket for the hoard.",
                               drop.name, campaign.name, campaign.game_name)
                 if self.status is not None:
-                    self.status.claimed(self.p.key, drop.name, campaign.name, campaign.game_name)
-                if self.notifier:
-                    await self.notifier.send(f"[{self.p.key}] Claimed **{drop.name}** "
-                                             f"({campaign.game_name} - {campaign.name})")
+                    self.status.claimed(self.p.key, drop.name, campaign.name, campaign.game_name,
+                                        drop.image)
+                self._alert("claimed", f"Claimed: {drop.name}",
+                            f"{campaign.game_name}: {campaign.name} ({self.p.key})",
+                            campaign_links(campaign)["claim_url"], drop.image)
             else:
                 self.log.warning("Couldn't claim '%s' yet. Will try again later.", drop.name)
         return count
@@ -378,13 +454,18 @@ class Farmer:
                 self.log.error("Login failed: %s (retrying in 10 minutes, or as soon as you log "
                                "in on the status page)", exc)
                 self._st(state="needs login", error=str(exc))
+                self._alert_login()
                 if await self._wait_for_credentials(600):
                     return None
         return None
 
     async def run(self, interactive: bool = False) -> None:
         if self.status is not None:
-            self.p.on_login_prompt = lambda prompt: self._st(login=prompt)
+            def on_prompt(prompt: Any) -> None:
+                self._st(login=prompt)
+                if prompt:
+                    self._alert_login()
+            self.p.on_login_prompt = on_prompt
         try:
             while not self.stop.is_set():
                 account = await self._login(interactive)
@@ -392,6 +473,7 @@ class Farmer:
                     return
                 self.log.info("Logged in as %s. Let the grind begin.", account)
                 self._st(state="running", account=account, login=None, error="")
+                self._login_alerted = False
                 await self._mine()
         finally:
             await self.p.close()
@@ -421,12 +503,12 @@ class Farmer:
         self.reselect.clear()
         await self.refresh()
         cfg = self.pcfg()
-        ranked = rank_campaigns(self.campaigns, cfg)
+        ranked = self._ranked(cfg)
         if not ranked:
             await self.p.stop_watching()
             self.current = None
             if cfg.priority_only and not cfg.priority:
-                self._st(state="idle: no games picked yet (pick some on the Pick games page)",
+                self._st(state="idle: no games picked yet (pick some in the Game Library)",
                          watching=None, error="")
                 self.log.info("No games picked, so no farming. Pick some on the /games page.")
                 await self._nap(self.config.idle_minutes * 60)
@@ -487,7 +569,9 @@ class Farmer:
         def publish() -> None:
             self._st(state="watching", error="", watching={
                 "channel": channel.name, "campaign": campaign.name, "game": campaign.game_name,
-                "drop": drop.name,
+                "drop": drop.name, "image": campaign.image, "drop_image": drop.image,
+                "minutes": round(drop.current_minutes, 1), "required": round(drop.required_minutes, 1),
+                "url": channel_url(campaign.platform, channel.login),
                 "progress": f"{fmt_minutes(drop.current_minutes)}/{fmt_minutes(drop.required_minutes)}"})
 
         publish()
@@ -570,22 +654,6 @@ class Farmer:
             self.mark_bad(self.current.login, minutes)
         await self.p.stop_watching()
         self.current = None
-
-
-class Notifier:
-    """Optional Discord webhook ping on claims."""
-
-    def __init__(self, webhook: str, http: Any):
-        self.webhook = webhook
-        self.http = http
-
-    async def send(self, text: str) -> None:
-        if not self.webhook:
-            return
-        try:
-            await self.http.request("POST", self.webhook, json={"content": text}, retries=1)
-        except Exception as exc:
-            logging.getLogger("dropsfarmer").debug("Discord webhook failed: %s", exc)
 
 
 def shuffle_top(channels: list[Channel], top: int = 3) -> list[Channel]:

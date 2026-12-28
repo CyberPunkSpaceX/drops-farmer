@@ -363,6 +363,12 @@ def channel_from_info(info: dict) -> Channel | None:
                    stream_id=str(ls.get("id") or ""), live=bool(ls and ls.get("is_live", True)))
 
 
+def _reward_image(r: dict) -> str:
+    url = str(r.get("image_url") or "")
+    # Kick sends paths relative to its CDN; a wrong guess just means no picture on the page
+    return url if not url or url.startswith("https://") else "https://ext.cdn.kick.com/" + url.lstrip("/")
+
+
 def _reward_minutes(r: dict) -> float:
     for key in ("required_units", "required_minutes", "units_required"):
         if r.get(key) is not None:
@@ -384,7 +390,7 @@ def parse_campaigns(public: Any, progress: Any = None) -> list[Campaign]:
         starts = parse_time(c.get("starts_at") or c.get("start_at"))
         ends = parse_time(c.get("ends_at") or c.get("end_at"), default=parse_time("9999-01-01T00:00:00Z"))
         drops = [Drop(id=str(r["id"]), name=r.get("name", "Mystery loot"), required_minutes=_reward_minutes(r),
-                      starts_at=starts, ends_at=ends)
+                      starts_at=starts, ends_at=ends, image=_reward_image(r))
                  for r in c.get("rewards") or [] if r.get("id") is not None]
         linked = True
         if c.get("is_connected") is False or c.get("connected") is False:

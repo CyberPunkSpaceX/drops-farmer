@@ -675,7 +675,7 @@ def test_games_api_and_save(tmp_path):
     assert any(g["name"] == "EVE Online" for g in games) and any(g["name"] == "World of Warships" for g in games)
     assert not any(g["name"] == "Marvel Rivals" and not g["live"] for g in games)   # no duplicate
     assert api["twitch"]["settings"]["priority"] == ["Rust"] and not api["twitch"]["saved"]
-    assert out["page"][0] == 200 and "Pick games" in out["page"][1] and out["inv"][0] == 200
+    assert out["page"][0] == 200 and "Game Library" in out["page"][1] and out["inv"][0] == 200
     assert out["nocsrf"][0] == 403 and out["save"][0] == 200 and out["bad"][0] == 400
     assert out["refresh"][0] == 200 and len(calls) == 2
     after = _json.loads(out["after"][1])["twitch"]
@@ -714,3 +714,208 @@ def test_docker_config_farms_nothing_until_games_are_picked(monkeypatch):
     farmer = Farmer(fp, PlatformConfig(priority_only=True), Config(idle_minutes=0.001), status=St())
     asyncio.run(farmer._cycle())
     assert "no games picked" in seen["state"] and fp.watching is None
+
+
+# ------------------------------------------------------------------ alerts, free games, steam, skips
+
+class FakeHttp:
+    """Answers by URL; records what was sent."""
+
+    def __init__(self, answers=None, fail=None):
+        self.answers, self.fail, self.sent = answers or {}, fail, []
+
+    async def request(self, method, url, **kw):
+        self.sent.append((method, url, kw))
+        if self.fail:
+            raise self.fail
+
+    async def get_json(self, url, **kw):
+        self.sent.append(("GET", url, kw))
+        return next(v for k, v in self.answers.items() if k in url)
+
+
+HOOK = "https://discord.com/api/webhooks/123/s3cret"
+
+
+def test_alerts_never_leak_secrets_and_keep_blank_ones(tmp_path):
+    from dropsfarmer.alerts import Alerts
+    a = Alerts(Store(tmp_path), FakeHttp())
+    a.update("discord", {"webhook": HOOK})
+    a.update("push", {"topic": "my-topic", "token": "tk_abc"})
+    a.update("email", {"to": "a@b.co", "host": "smtp.x", "port": "465", "user": "a@b.co", "password": "hunter2"})
+    text = repr(a.public())
+    assert not any(x in text for x in ("s3cret", "tk_abc", "hunter2"))
+    a.update("push", {"topic": "other", "token": ""})
+    assert a.data["push"]["token"] == "tk_abc"
+    a.update("push", {"topic": "other", "server": "https://elsewhere.example", "token": ""})
+    assert a.data["push"]["token"] == ""      # a saved token never follows you to a new server
+    for bad in ({"webhook": "https://evil.example/api/webhooks/1/x"}, {"webhook": "http://discord.com/api/webhooks/1/x"}):
+        with pytest.raises(ValueError):
+            a.update("discord", bad)
+    assert Alerts(Store(tmp_path), FakeHttp()).data["discord"]["webhook"] == HOOK
+    a.update("discord", {"forget": True})     # forgotten beats config.toml
+    assert not Alerts(Store(tmp_path), FakeHttp(), HOOK).public()["discord"]["enabled"]
+
+
+def test_alerts_send_to_enabled_channels_only_and_hide_the_webhook_on_failure(tmp_path):
+    from dropsfarmer.alerts import Alert, AlertError, Alerts
+    from dropsfarmer.http import HttpError
+
+    async def go():
+        http = FakeHttp()
+        a = Alerts(Store(tmp_path), http, HOOK)
+        a.update("push", {"topic": "t1"})
+        a.update("push", {"enabled": False})
+        a.notify(Alert("claimed", "Claimed: Hat", "Rust", "https://x"))
+        a.notify(Alert("free_games", "off by default", ""))
+        await a.flush()
+        assert [u for _, u, _ in http.sent] == [HOOK]
+        assert http.sent[0][2]["json"]["allowed_mentions"] == {"parse": []}
+        http.fail = HttpError(404, HOOK)
+        with pytest.raises(AlertError) as e:
+            await a.test("discord")
+        assert "404" in str(e.value) and "s3cret" not in str(e.value) + repr(a.public())
+    asyncio.run(go())
+
+
+def test_new_campaign_alert_first_look_is_silent(tmp_path):
+    class Rec:
+        def __init__(self):
+            self.got = []
+
+        def notify(self, alert):
+            self.got.append(alert)
+
+    fp, rec, store = FakePlatform(), Rec(), Store(tmp_path)
+    f = Farmer(fp, PlatformConfig(priority=["Rust"]), Config(), rec, seen=store)
+    camps = [mk_campaign("a", "Rust", 5)]
+
+    async def fetch():
+        return camps
+    fp.fetch_campaigns = fetch
+    asyncio.run(f.refresh())
+    assert rec.got == []
+    camps += [mk_campaign("b", "Rust", 5), mk_campaign("c", "Fortnite", 5)]
+    asyncio.run(f.refresh())
+    asyncio.run(f.refresh())
+    assert [(a.event, a.title) for a in rec.got] == [("new_campaign", "New Fake drop: Rust")]   # once, picked games only
+
+
+def test_skipped_campaigns_are_not_farmed(tmp_path):
+    from dropsfarmer.games import Skips
+    skips = Skips(Store(tmp_path))
+    f = Farmer(FakePlatform(), PlatformConfig(), Config(), skips=skips)
+    f.campaigns = [mk_campaign("a", "Rust", 5), mk_campaign("b", "Rust", 9)]
+    skips.set("a", "camp a")
+    assert [c.id for c in f._ranked(f.cfg)] == ["b"]
+    assert Skips(Store(tmp_path)).ids() == {"a"}
+    skips.set("a", on=False)
+    assert [c.id for c in f._ranked(f.cfg)] == ["a", "b"]
+
+
+def test_claim_history_survives_a_restart(tmp_path):
+    from dropsfarmer.status import Status
+    Status(Store(tmp_path)).claimed("twitch", "Hat", "Camp", "Rust", "https://img")
+    s = Status(Store(tmp_path)).snapshot()
+    assert s["claim_count"] == 1 and s["claims"][0]["image"] == "https://img"
+
+
+EPIC = {"data": {"Catalog": {"searchStore": {"elements": [
+    {"id": "1", "title": "Alien: Isolation", "productSlug": "alien-isolation", "keyImages": [{"type": "OfferImageWide", "url": "https://i"}],
+     "price": {"totalPrice": {"fmtPrice": {"originalPrice": "$39.99"}}},
+     "promotions": {"promotionalOffers": [{"promotionalOffers": [{"startDate": "2020-01-01T00:00:00Z", "endDate": "2999-01-01T00:00:00Z", "discountSetting": {"discountPercentage": 0}}]}]}},
+    {"id": "2", "title": "Mystery Game", "productSlug": "[]",
+     "promotions": {"promotionalOffers": [], "upcomingPromotionalOffers": [{"promotionalOffers": [{"startDate": "2998-01-01T00:00:00Z", "endDate": "2999-01-01T00:00:00Z", "discountSetting": {"discountPercentage": 0}}]}]}},
+    {"id": "3", "title": "Merely 40% off", "promotions": {"promotionalOffers": [{"promotionalOffers": [{"discountSetting": {"discountPercentage": 60}}]}]}},
+    {"id": "4", "title": "No promo", "promotions": None}]}}}}
+GP = [{"id": 609, "title": "Alien: Isolation (Epic Games) Giveaway", "type": "Game", "platforms": "PC, Epic Games Store", "end_date": "2999-01-01 23:59:00"},
+      {"id": 7, "title": "Maze Burrow (itch.io) Giveaway", "type": "Game", "worth": "$2.99", "platforms": "PC, Itch.io, DRM-Free", "end_date": "N/A",
+       "open_giveaway_url": "javascript:alert(1)"},
+      {"id": 8, "title": "Some Skin Key Giveaway", "type": "DLC", "platforms": "PC, Steam", "worth": "N/A"}]
+
+
+def test_free_games_merge_and_alert_only_for_new_ones(tmp_path):
+    from dropsfarmer.extras import FreeGames
+
+    class Rec:
+        got = []
+
+        def notify(self, alert):
+            self.got.append(alert)
+    http = FakeHttp({"epicgames": EPIC, "gamerpower": list(GP)})
+    fg = FreeGames(Store(tmp_path), http, Rec())
+    asyncio.run(fg.refresh())
+    items = {g["title"]: g for g in fg.public()["items"]}
+    assert set(items) == {"Alien: Isolation", "Mystery Game", "Maze Burrow", "Some Skin Key"}
+    assert items["Alien: Isolation"]["url"].endswith("/p/alien-isolation") and items["Mystery Game"]["upcoming"]
+    assert items["Maze Burrow"]["url"] == "" and items["Maze Burrow"]["ends"] == ""
+    assert items["Some Skin Key"]["kind"] == "loot" and Rec.got == []
+    http.answers["gamerpower"].append({"id": 9, "title": "New One (Steam) Giveaway", "type": "Game", "platforms": "PC, Steam"})
+    asyncio.run(fg.refresh())
+    asyncio.run(fg.refresh())
+    assert len(Rec.got) == 1 and "New One" in Rec.got[0].text
+    http.answers["gamerpower"] = {"status": 0}   # what it says when there's nothing
+    http.answers["epicgames"] = None
+    asyncio.run(fg.refresh())
+    assert fg.public()["items"] == [] and not fg.errors
+
+
+def test_steam_matches_drop_games(tmp_path):
+    from dropsfarmer.extras import Steam
+    http = FakeHttp({
+        "GetOwnedGames": {"response": {"games": [{"appid": 730, "name": "Counter-Strike 2"}, {"appid": 1, "name": "Solitaire"}]}},
+        "GetWishlist": {"response": {"items": [{"appid": 252490}]}},
+        "GetItems": {"response": {"store_items": [{"appid": 252490, "name": "Rust®"}, {"success": 42}]}}})
+    st = Steam(Store(tmp_path), http)
+    platforms = {"twitch": {"games": [{"name": "Rust", "active": 2, "upcoming": 0}, {"name": "Counter-Strike", "active": 0, "upcoming": 0}]}}
+    asyncio.run(st.connect("https://steamcommunity.com/profiles/76561197960287930/", "A" * 32))
+    pub = st.public(platforms)
+    assert [(m["name"], m["where"]) for m in pub["matches"]] == [("Rust®", "wishlist"), ("Counter-Strike 2", "library")]
+    assert pub["has_key"] and "A" * 32 not in repr(pub)
+    for bad in ("", "../../etc", "https://evil.example/id/x"):
+        with pytest.raises(ValueError):
+            asyncio.run(st.connect(bad))
+    st.disconnect()
+    assert Steam(Store(tmp_path), http).data == {}
+
+
+def test_every_page_and_api_answers(tmp_path):
+    import json as _json
+    from dropsfarmer.alerts import Alerts
+    from dropsfarmer.engine import inventory_rows
+    from dropsfarmer.extras import FreeGames, Steam
+    from dropsfarmer.games import GameSettings, Skips
+    from dropsfarmer.status import PAGES, Status, serve
+    from dropsfarmer.webapi import build_api
+    store, http = Store(tmp_path), FakeHttp()
+
+    async def go():
+        st = Status(store)
+        st.games, st.alerts, st.free = GameSettings(store), Alerts(store, http), FreeGames(store, http)
+        st.api = build_api(st, st.alerts, st.free, Steam(store, http), Skips(store))
+        c = mk_campaign("camp1", "<script>evil", 30)
+        c.image = 'https://x/"onerror="alert(1)'
+        c.link_url, c.linked = "javascript:alert(1)", False
+        cfg = PlatformConfig()
+        st.set("twitch", platform="twitch", account_name="default", account="bob", state="watching",
+               inventory=inventory_rows([c], [], cfg))
+        server = await serve(st, 0, "127.0.0.1")
+        port = server.sockets[0].getsockname()[1]
+        h = {"X-Requested-With": "dropsfarmer"}
+        for path in ("/", *PAGES, *(p for m, p in st.api if m == "GET")):
+            code, body = await _http(port, "GET", path)
+            assert code == 200, path
+            if path == "/":
+                assert "&lt;script&gt;evil" in body and "<script>evil" not in body
+                assert "javascript:" not in body and '"onerror="' not in body
+        assert (await _http(port, "POST", "/api/skip", b'{"id":"camp1"}'))[0] == 403
+        assert (await _http(port, "POST", "/api/skip", b'{"id":"camp1"}', h))[0] == 200
+        assert st.platforms["twitch"]["inventory"][0]["skipped"]
+        assert (await _http(port, "POST", "/api/skip", b'[]', h))[0] == 400
+        assert (await _http(port, "POST", "/api/alerts/discord", b'{"webhook":"nope"}', h))[0] == 400
+        assert (await _http(port, "POST", "/api/alerts/discord", _json.dumps({"webhook": HOOK}).encode(), h))[0] == 200
+        assert (await _http(port, "POST", "/api/alerts/discord/test", b"", h))[0] == 200
+        assert "s3cret" not in (await _http(port, "GET", "/api/alerts"))[1]
+        assert (await _http(port, "POST", "/games", b"", h))[0] == 405
+        server.close()
+    asyncio.run(go())
