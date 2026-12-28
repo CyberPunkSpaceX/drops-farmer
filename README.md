@@ -180,6 +180,25 @@ edit it, and mount it over `/app/config.toml` as a docker config.
 Nightly backup: `sudo sh deploy/install-backup.sh` installs a systemd timer (04:45 UTC) that runs
 `deploy/backup.sh`, which tars the data volume to `/mnt/gluster/backups/drops-farmer` and keeps 30 days.
 
+## The web pages
+
+The status port serves a small dashboard. There's no login on it, so keep it on your LAN or VPN.
+
+| Page | What it does |
+|---|---|
+| Dashboard | What's being farmed, live drops for your games (with "start within" deadlines), recent loot |
+| Game Library, My Games | Pick, order and block games. Changes save by themselves |
+| Inventory | Every campaign and reward with progress. **Skip** makes the farmer leave a campaign alone |
+| Claim History | The last 500 claims, kept across restarts |
+| Free Games | Free-to-keep games and loot from Epic's feed and [GamerPower](https://www.gamerpower.com), checked hourly |
+| Steam | Matches your wishlist, or your whole library with a free Steam Web API key, against drop games |
+| Alerts | Discord webhook, phone/browser push through [ntfy](https://ntfy.sh), or email over SMTP |
+| Accounts & Login | Twitch code and Kick token logins |
+
+Alert settings, the Steam key, skips and history live in `data/` as JSON files next to the logins.
+Secrets are write-only: the pages can replace or forget them, never read them back. A
+`discord_webhook` in `config.toml` is used until you save or forget Discord on the Alerts page.
+
 ## Several accounts
 
 List them under the platform. Every account inherits the platform's settings and can

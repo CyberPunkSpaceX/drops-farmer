@@ -11,12 +11,15 @@ import sys
 from logging.handlers import RotatingFileHandler
 
 from . import __version__
+from .alerts import Alerts
 from .config import Config, Store, load_config, mask_proxy
-from .games import GameSettings
-from .engine import Farmer, Notifier, Platform, claimable, rank_campaigns
+from .extras import FreeGames, Steam
+from .games import GameSettings, Skips
+from .engine import Farmer, Platform, claimable, rank_campaigns
 from .http import Http
 from .status import Status, serve
 from .util import fmt_minutes, now
+from .webapi import build_api
 
 BANNER = r"""
    ___                    ___
@@ -110,18 +113,23 @@ async def cmd_run(config: Config, which: str | None) -> int:
         print("Both platforms are disabled in config. A farmer with no mine. Bold.")
         return 1
     hook_http = Http(proxy=config.proxy)
-    notifier = Notifier(config.discord_webhook, hook_http) if config.discord_webhook else None
-    status = Status()
+    store = Store(config.data_dir)
+    alerts = Alerts(store, hook_http, config.discord_webhook)
+    skips = Skips(store)
+    free = FreeGames(store, hook_http, alerts)
+    status = Status(store)
+    status.alerts, status.free = alerts, free
+    status.api = build_api(status, alerts, free, Steam(store, hook_http), skips)
     server = None
     if config.status_port:
         server = await serve(status, config.status_port)
-    games = GameSettings(Store(config.data_dir))
+    games = GameSettings(store)
     status.games = games
     for name in ("twitch", "kick"):
         pc = getattr(config, name)
         status.config_games[name] = {"mode": "only" if pc.priority_only else "all",
                                      "priority": list(pc.priority), "exclude": list(pc.exclude)}
-    farmers = [Farmer(p, _pcfg(config, p), config, notifier, status, games) for p in platforms]
+    farmers = [Farmer(p, _pcfg(config, p), config, alerts, status, games, skips, store) for p in platforms]
     status.on_reselect.extend(f.request_reselect for f in farmers)
     for f in farmers:
         if hasattr(f.p, "set_token"):
@@ -157,12 +165,20 @@ async def cmd_run(config: Config, which: str | None) -> int:
             loop.add_signal_handler(sig, _stop)
         except (NotImplementedError, RuntimeError):  # Windows
             pass
+    stop_extras = asyncio.Event()
+    # the free games feed only exists for the web page and its alerts
+    extras = asyncio.ensure_future(free.run(stop_extras)) if config.status_port else None
     try:
         results = await asyncio.gather(*(m.run(interactive=False) for m in farmers), return_exceptions=True)
         for m, r in zip(farmers, results):
             if isinstance(r, Exception):
                 logging.getLogger("dropsfarmer").error("%s farmer died: %s", m.p.key, r)
     finally:
+        stop_extras.set()
+        if extras is not None:
+            extras.cancel()
+            await asyncio.gather(extras, return_exceptions=True)
+        await alerts.flush()
         await hook_http.close()
         if server is not None:
             server.close()

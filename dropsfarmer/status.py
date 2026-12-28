@@ -1,28 +1,36 @@
-"""A tiny read-only status page, so you can check on the farmer (and see the Twitch login
-code) without spelunking through container logs. No framework, no auth, no secrets shown.
+"""The farmer's web server: dashboard, game picks, alerts and logins, without spelunking
+through container logs. No framework, no auth, no secrets shown.
 Put it behind a reverse proxy with an access list if it's reachable from anywhere scary."""
 
 from __future__ import annotations
 
 import asyncio
-import html
 import json
 import logging
 from datetime import datetime
 from typing import Any
 
 from . import __version__
-from .pages import GAMES_BODY, GAMES_JS, INVENTORY_BODY, INVENTORY_JS, render_page
+from .pages import (ALERTS_BODY, ALERTS_JS, DASHBOARD_JS, FREE_BODY, FREE_JS, GAMES_JS, HISTORY_BODY,
+                    HISTORY_JS, INVENTORY_BODY, INVENTORY_JS, LIBRARY_BODY, MYGAMES_BODY, STEAM_BODY,
+                    STEAM_JS, icon, render_dashboard, render_page)
 from .util import now
+from .webapi import CLIENT_ERRORS
 
 log = logging.getLogger("dropsfarmer.status")
 
 
 class Status:
-    def __init__(self) -> None:
+    HISTORY = 500
+
+    def __init__(self, store: Any = None) -> None:
         self.started = now()
+        self.store = store                          # config.Store; None = claims aren't kept
+        self.alerts: Any = None                     # alerts.Alerts
+        self.free: Any = None                       # extras.FreeGames
+        self.api: dict[tuple[str, str], Any] = {}   # (method, path) -> handler, from webapi.build_api
         self.platforms: dict[str, dict[str, Any]] = {}
-        self.claims: list[dict[str, str]] = []
+        self.claims: list[dict[str, str]] = (store.load("history").get("claims") or []) if store else []
         # name -> async callable(dict) -> str, used by the login page (e.g. "kick_token")
         self.actions: dict[str, Any] = {}
         self.games: Any = None                      # GameSettings, when the farmer runs
@@ -37,14 +45,36 @@ class Status:
         self.p(name).update(fields)
         self.p(name)["updated"] = now().isoformat(timespec="seconds")
 
-    def claimed(self, platform: str, drop: str, campaign: str, game: str) -> None:
+    def claimed(self, platform: str, drop: str, campaign: str, game: str, image: str = "") -> None:
         self.claims.insert(0, {"at": now().isoformat(timespec="seconds"), "platform": platform,
-                               "drop": drop, "campaign": campaign, "game": game})
-        del self.claims[50:]
+                               "drop": drop, "campaign": campaign, "game": game, "image": image})
+        del self.claims[self.HISTORY:]
+        if self.store:
+            try:
+                self.store.save("history", {"claims": self.claims})
+            except OSError as exc:   # a full disk mustn't look like a failed claim
+                log.warning("Couldn't save the claim history: %s", exc)
 
     def snapshot(self) -> dict[str, Any]:
         return {"version": __version__, "started": self.started.isoformat(timespec="seconds"),
-                "platforms": self.platforms, "claims": self.claims}
+                "platforms": self.platforms, "claims": self.claims[:50], "claim_count": len(self.claims)}
+
+    def tracked(self) -> list[str]:
+        """Names of all picked games, across platforms."""
+        from .games import norm
+        out: dict[str, str] = {}
+        for platform in {p.get("platform") for p in self.platforms.values() if p.get("platform")}:
+            picks = (self.games.get(platform) if self.games is not None else None) or self.config_games.get(platform) or {}
+            for g in picks.get("priority") or []:
+                out.setdefault(norm(g), g)
+        return list(out.values())
+
+    def mark_skipped(self, campaign_id: str, on: bool) -> None:
+        """Show a skip right away; the farmer's next refresh fills in the real order."""
+        for p in self.platforms.values():
+            for c in p.get("inventory") or []:
+                if c["id"] == campaign_id:
+                    c.update(skipped=on, rank=None, skip_reason="skipped by you" if on else "back in the queue")
 
 
     def reselect(self) -> None:
@@ -84,75 +114,7 @@ class Status:
         return out
 
 
-def _esc(v: Any) -> str:
-    return html.escape(str(v if v is not None else ""))
-
-
-def render_html(s: dict[str, Any]) -> str:
-    cards = []
-    for name, p in s["platforms"].items():
-        rows = []
-        login = p.get("login")
-        if p.get("state") == "needs login" and not login:
-            rows.append('<div class="login">Not logged in. <a href="/login">Log in here</a>.</div>')
-        if login:
-            rows.append(f'<div class="login">Log in: open <a href="{_esc(login["uri"])}" target="_blank">'
-                        f'{_esc(login["uri"])}</a> and enter <code>{_esc(login["code"])}</code></div>')
-        if p.get("error"):
-            rows.append(f'<div class="err">{_esc(p["error"])}</div>')
-        w = p.get("watching")
-        if w:
-            rows.append(f'<p>Watching <b>{_esc(w["channel"])}</b> for <b>{_esc(w["campaign"])}</b> '
-                        f'({_esc(w["game"])}): {_esc(w["drop"])} at {_esc(w["progress"])}</p>')
-        camps = "".join(
-            f"<tr><td>{_esc(c['game'])}</td><td>{_esc(c['name'])}</td><td>{_esc(c['progress'])}</td>"
-            f"<td>{_esc(c['ends'])}</td></tr>" for c in p.get("campaigns", []))
-        if camps:
-            rows.append("<table><tr><th>Game</th><th>Campaign</th><th>Progress</th><th>Ends</th></tr>"
-                        f"{camps}</table>")
-        cards.append(f'<section><h2>{_esc(name)} <span class="st">{_esc(p.get("state"))}</span></h2>'
-                     f'<p class="muted">Account: {_esc(p.get("account") or "-")} · updated {_esc(p.get("updated", "-"))}</p>'
-                     f'{"".join(rows)}</section>')
-    claims = "".join(f"<li>{_esc(c['at'])} [{_esc(c['platform'])}] {_esc(c['drop'])} "
-                     f"<span class='muted'>({_esc(c['game'])})</span></li>" for c in s["claims"]) or "<li>None yet. Patience, grasshopper.</li>"
-    return f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="refresh" content="15"><title>Drops Farmer</title><style>
-:root{{--bg:#f6f6f4;--fg:#1d1d1b;--card:#fff;--muted:#6b6b66;--accent:#7c3aed;--err:#b42318;--line:#e3e3de}}
-@media (prefers-color-scheme:dark){{:root{{--bg:#151514;--fg:#ececea;--card:#1f1f1d;--muted:#9a9a94;--accent:#a78bfa;--err:#f97066;--line:#33332f}}}}
-body{{background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif;margin:0;padding:16px;max-width:900px;margin:auto}}
-section{{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 16px;margin:12px 0}}
-h1{{font-size:22px}} h2{{font-size:18px;margin:4px 0}} .st{{font-size:13px;color:var(--accent);font-weight:500}}
-.muted{{color:var(--muted);font-size:13px}} .err{{color:var(--err)}} code{{font-size:20px;font-weight:700;letter-spacing:2px}}
-.login{{border:2px dashed var(--accent);border-radius:8px;padding:10px;margin:8px 0}}
-table{{width:100%;border-collapse:collapse;font-size:14px}} td,th{{text-align:left;padding:4px 6px;border-top:1px solid var(--line)}}
-a{{color:var(--accent)}}</style></head><body>
-<h1>⛏ Drops Farmer <span class="muted">v{_esc(s['version'])} · up since {_esc(s['started'])}</span></h1>
-{''.join(cards) or '<p>Warming up...</p>'}
-<section><h2>Recent claims</h2><ul>{claims}</ul></section>
-<p class="muted"><a href="/games">Pick games</a> · <a href="/inventory">Inventory</a> · <a href="/login">Log in / change accounts</a> · JSON at <a href="/api/status">/api/status</a> · refreshes every 15 s.</p></body></html>"""
-
-
-LOGIN_CSS = """
-:root{--bg:#f6f6f4;--fg:#1d1d1b;--card:#fff;--muted:#6b6b66;--accent:#7c3aed;--ok:#067647;--err:#b42318;--line:#e3e3de}
-@media (prefers-color-scheme:dark){:root{--bg:#151514;--fg:#ececea;--card:#1f1f1d;--muted:#9a9a94;--accent:#a78bfa;--ok:#47cd89;--err:#f97066;--line:#33332f}}
-*{box-sizing:border-box}
-body{background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,sans-serif;margin:0 auto;padding:16px;max-width:760px}
-section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 18px;margin:14px 0}
-h1{font-size:22px;margin:8px 0} h2{font-size:18px;margin:2px 0 8px} ol{padding-left:20px} li{margin:6px 0}
-.muted{color:var(--muted);font-size:13px} .ok{color:var(--ok)} .err{color:var(--err)}
-.code{font:700 28px/1.2 ui-monospace,monospace;letter-spacing:4px;margin:6px 0}
-.bm{display:inline-block;background:var(--accent);color:#fff;padding:8px 14px;border-radius:8px;text-decoration:none;font-weight:600;cursor:grab}
-textarea{width:100%;min-height:70px;font:13px ui-monospace,monospace;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg)}
-button{background:var(--accent);color:#fff;border:0;padding:8px 14px;border-radius:8px;font-weight:600;cursor:pointer}
-a{color:var(--accent)} details{margin-top:10px}
-"""
-
 LOGIN_JS = r"""
-function el(tag, attrs, ...kids){ const e=document.createElement(tag);
-  for (const [k,v] of Object.entries(attrs||{})) { if (k==='text') e.textContent=v; else if (k==='html') e.innerHTML=v; else e.setAttribute(k,v); }
-  for (const k of kids) if (k) e.append(k); return e; }
-function show(e, ok, text){ e.className = ok ? 'ok' : 'err'; e.textContent = text; }
-
 function bookmarklet(acct){
   return "javascript:(()=>{if(location.hostname.indexOf('kick.com')<0){alert('Open kick.com and log in first, then click this bookmark.');return}"
     + "var m=document.cookie.match(/(?:^|;\\s*)session_token=([^;]+)/);"
@@ -178,7 +140,7 @@ const cards = {};
 function card(key, p){
   const acct = p.account_name || 'default', title = p.platform === 'kick' ? 'Kick' : 'Twitch';
   const label = acct === 'default' ? title : title + ' · ' + acct;
-  const sec = el('section', {}, el('h2', {text: label}), el('p', {id: 'state-' + key, class: 'muted', text: 'Checking...'}));
+  const sec = el('div', {class: 'in'}, el('p', {id: 'state-' + key, class: 'muted', text: 'Checking...'}));
   if (p.proxy) sec.append(el('p', {class:'muted', text: 'Routed through ' + p.proxy}));
   if (p.platform === 'twitch') {
     const box = el('div', {id: 'code-' + key, hidden: ''},
@@ -187,7 +149,7 @@ function card(key, p){
         el('li', {html: 'Click <b>Activate</b>. This page notices by itself within a few seconds.'})));
     sec.append(box, el('p', {class: 'muted', text: 'The farmer asks Twitch for a code whenever this account has no valid login.'}));
   } else {
-    const a = el('a', {class: 'bm', text: 'Send Kick login' + (acct === 'default' ? '' : ' (' + acct + ')')}); a.href = bookmarklet(acct);
+    const a = el('a', {class: 'btn', style: 'cursor:grab', text: 'Send Kick login' + (acct === 'default' ? '' : ' (' + acct + ')')}); a.href = bookmarklet(acct);
     // Clicking it here does nothing useful: it has to be bookmarked, then clicked while on kick.com
     a.onclick = (ev) => { ev.preventDefault(); show(document.getElementById('kick-result-' + acct), false,
       "Don't click it here. Drag it onto your bookmarks bar (Firefox: Ctrl+Shift+B shows the bar, or right-click the button > Bookmark Link), then click the bookmark while you're on kick.com."); };
@@ -202,7 +164,7 @@ function card(key, p){
         el('p', {class: 'muted', html: 'On kick.com press F12, then open <b>Storage</b> (Firefox) or <b>Application</b> (Chrome/Edge) → Cookies → https://kick.com. Copy the value of <code>session_token</code> and paste it here.'}),
         ta, el('p', {}, btn)));
   }
-  return sec;
+  return el('section', {}, el('h2', {}, plat(p.platform), ' ' + label), sec);
 }
 
 async function refresh(){
@@ -241,15 +203,36 @@ setInterval(refresh, 4000);
 """
 
 
-def render_login(s: dict[str, Any]) -> str:
-    return f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Drops Farmer Login</title><style>{LOGIN_CSS}</style></head><body>
-<h1>🔑 Log in to Drops Farmer</h1>
-<p class="muted"><a href="/">← back to the status page</a>. Logins are saved in the farmer's data volume and never leave this server.</p>
-<p id="global-result" class="muted"></p>
+LOGIN_BODY = f"""
+<h1>{icon("user")} Accounts &amp; Login</h1>
+<p class="sub">Which Twitch and Kick accounts the farmer uses. Logins are saved in the farmer's data volume and never leave this server.</p>
+<p id="global-result" class="muted" role="status"></p>
 <div id="accounts"></div>
 <p class="muted">Anyone who can open this page can log the farmer into a different account, so keep it LAN/VPN-only.</p>
-<script>{LOGIN_JS}</script></body></html>"""
+"""
+
+# path -> (title, body, script)
+PAGES = {
+    "/games": ("Game Library", LIBRARY_BODY, GAMES_JS),
+    "/my-games": ("My Games", MYGAMES_BODY, GAMES_JS),
+    "/inventory": ("Inventory", INVENTORY_BODY, INVENTORY_JS),
+    "/history": ("Claim History", HISTORY_BODY, HISTORY_JS),
+    "/free-games": ("Free Games", FREE_BODY, FREE_JS),
+    "/steam": ("Steam", STEAM_BODY, STEAM_JS),
+    "/alerts": ("Alerts", ALERTS_BODY, ALERTS_JS),
+    "/login": ("Accounts & Login", LOGIN_BODY, LOGIN_JS),
+}
+
+
+def render(status: Status, path: str) -> str:
+    tracked = status.tracked()
+    who = next((p["account"] for p in status.platforms.values() if p.get("account")), "")
+    sub = f"{len(tracked)} game{'' if len(tracked) == 1 else 's'} picked"
+    if path == "/":
+        body = render_dashboard(status.snapshot(), tracked, status.alerts.public() if status.alerts else None,
+                                status.free.public() if status.free else None)
+        return render_page(path, "Dashboard", body, DASHBOARD_JS, who, sub)
+    return render_page(path, *PAGES[path], who, sub)
 
 
 MAX_BODY = 16_384
@@ -274,7 +257,8 @@ async def _read_request(reader: asyncio.StreamReader) -> tuple[str, str, dict[st
     return method, path, headers, body
 
 
-REASONS = {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed"}
+REASONS = {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
+           500: "Internal Server Error"}
 
 
 async def handle_games(status: Status, path: str, headers: dict[str, str], body: bytes) -> tuple[int, dict]:
@@ -297,6 +281,26 @@ async def handle_games(status: Status, path: str, headers: dict[str, str], body:
     msg = ("Back to the config.toml game list." if data.get("reset")
            else "Saved. The farmer is re-choosing what to watch.")
     return 200, {"ok": True, "message": msg}
+
+
+async def handle_api(status: Status, method: str, path: str, headers: dict[str, str], body: bytes) -> tuple[int, dict]:
+    data: Any = {}
+    if method == "POST":
+        if headers.get("x-requested-with") != "dropsfarmer":
+            return 403, {"ok": False, "message": "missing X-Requested-With header"}
+        try:
+            data = json.loads(body or b"{}")
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            return 400, {"ok": False, "message": "expected a JSON object"}
+    try:
+        return 200, await status.api[method, path](data)
+    except CLIENT_ERRORS as exc:
+        return 400, {"ok": False, "message": str(exc)}
+    except Exception:
+        log.exception("%s %s failed", method, path)
+        return 500, {"ok": False, "message": "That broke something. The farmer's log has the gory details."}
 
 
 async def handle_action(status: Status, path: str, headers: dict[str, str], body: bytes) -> tuple[int, dict]:
@@ -331,22 +335,19 @@ async def serve(status: Status, port: int, host: str = "0.0.0.0") -> asyncio.bas
             elif method == "POST" and (path.startswith("/api/games/") or path == "/api/refresh"):
                 code, payload = await handle_games(status, path, headers, body)
                 ctype, out = "application/json", json.dumps(payload).encode()
+            elif ("GET" if method == "HEAD" else method, path) in status.api:
+                code, payload = await handle_api(status, "GET" if method == "HEAD" else method, path, headers, body)
+                ctype, out = "application/json", json.dumps(payload).encode()
             elif method not in ("GET", "HEAD"):
-                code, ctype, out = 405, "text/plain", b"read-only, except for logins and game picks"
+                code, ctype, out = 405, "text/plain", b"nothing to post here"
             elif path == "/healthz":
                 code, ctype, out = 200, "text/plain", b"ok"
             elif path == "/api/status":
                 code, ctype, out = 200, "application/json", json.dumps(status.snapshot()).encode()
-            elif path == "/":
-                code, ctype, out = 200, "text/html; charset=utf-8", render_html(status.snapshot()).encode()
+            elif path == "/" or path in PAGES:
+                code, ctype, out = 200, "text/html; charset=utf-8", render(status, path).encode()
             elif path == "/api/games":
                 code, ctype, out = 200, "application/json", json.dumps(status.games_payload()).encode()
-            elif path == "/games":
-                code, ctype, out = 200, "text/html; charset=utf-8", render_page("Pick games", GAMES_BODY, GAMES_JS).encode()
-            elif path == "/inventory":
-                code, ctype, out = 200, "text/html; charset=utf-8", render_page("Inventory", INVENTORY_BODY, INVENTORY_JS).encode()
-            elif path == "/login":
-                code, ctype, out = 200, "text/html; charset=utf-8", render_login(status.snapshot()).encode()
             else:
                 code, ctype, out = 404, "text/plain", b"nothing here but tumbleweeds"
             writer.write(f"HTTP/1.1 {code} {REASONS.get(code, 'OK')}\r\nContent-Type: {ctype}\r\n"
