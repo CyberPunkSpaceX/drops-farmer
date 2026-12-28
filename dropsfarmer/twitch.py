@@ -8,6 +8,7 @@ chunks every ~20 seconds. No video is downloaded; your bandwidth lives to see an
 from __future__ import annotations
 
 import asyncio
+import base64
 import copy
 import json
 import logging
@@ -131,6 +132,8 @@ class TwitchPlatform(Platform):
         self._stream_url: str | None = None
         self._watching: Channel | None = None
         self._campaigns: list[Campaign] = []
+        self._spade_url: str | None = None
+        self._last_spade = 0.0
         self._discovery = False          # True while Twitch hides the drops dashboard from us
         self._warned_discovery = False
 
@@ -464,12 +467,49 @@ class TwitchPlatform(Platform):
         chunks = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("http")]
         if not chunks:
             return False
-        # HEAD the newest few segments: enough for Twitch to count us, zero video downloaded
-        for chunk in chunks[-3:]:
+        # HEAD every listed segment (like a player fetching them), zero video downloaded
+        for chunk in chunks:
             h = await self.http.request("HEAD", chunk, ok_statuses=(403, 404, 410), retries=1)
             if h.status_code != 200:
                 return False
+        # and once a minute tell Twitch "minute watched", the event a real player sends
+        loop = asyncio.get_running_loop()
+        if loop.time() - self._last_spade >= 60:
+            self._last_spade = loop.time()
+            try:
+                await self._send_minute_watched(channel)
+            except Exception as exc:   # the HEADs alone still count; never kill the watch
+                log.debug("minute-watched event failed: %s", exc)
         return True
+
+    async def _get_spade_url(self, channel: Channel) -> str:
+        if self._spade_url:
+            return self._spade_url
+        url = SPADE_FALLBACK
+        try:
+            r = await self.http.request("GET", f"https://www.twitch.tv/{channel.login}",
+                                        ok_statuses=(403, 404, 555), retries=1)
+            m = SPADE_RE.search(r.text)
+            if not m:
+                js = SETTINGS_RE.search(r.text)
+                if js:
+                    r2 = await self.http.request("GET", js.group(1), ok_statuses=(403, 404), retries=1)
+                    m = SPADE_RE.search(r2.text)
+            if m:
+                url = m.group(1)
+        except Exception as exc:
+            log.debug("spade url lookup failed, using the default: %s", exc)
+        self._spade_url = url
+        return url
+
+    async def _send_minute_watched(self, channel: Channel) -> None:
+        payload = minute_watched_payload(channel, self.user_id)
+        url = await self._get_spade_url(channel)
+        r = await self.http.request("POST", url, data={"data": payload},
+                                    ok_statuses=(400, 403, 404), retries=1)
+        if r.status_code not in (200, 204):
+            log.debug("minute-watched got HTTP %s", r.status_code)
+            self._spade_url = None   # look it up again next time
 
     async def probe_progress(self, channel: Channel, campaign: Campaign) -> float | None:
         resp = await self.gql(self.op("CurrentDrop", {"channelID": channel.id}))
@@ -499,6 +539,22 @@ class TwitchPlatform(Platform):
 
 
 # ---------------------------------------------------------------------- parsing (pure, testable)
+
+SPADE_FALLBACK = "https://spade.twitch.tv/track"
+SPADE_RE = re.compile(r'"spade_?url": ?"(https://[^"\s]+)"', re.I)
+SETTINGS_RE = re.compile(r'src="(https://[\w.]+/config/settings\.[0-9a-f]{32}\.js)"', re.I)
+
+
+def minute_watched_payload(channel: Channel, user_id: str) -> str:
+    """The base64 'minute-watched' event a Twitch player posts to spade every minute."""
+    event = [{"event": "minute-watched", "properties": {
+        "broadcast_id": str(channel.stream_id), "channel_id": str(channel.id),
+        "channel": channel.login, "client_time": now().isoformat(timespec="seconds"),
+        "game": channel.game_name, "game_id": str(channel.game_id), "hidden": False,
+        "is_live": True, "live": True, "logged_in": True, "minutes_logged": 1, "muted": False,
+        "user_id": str(user_id)}}]
+    return base64.b64encode(json.dumps(event, separators=(",", ":")).encode()).decode()
+
 
 def channel_from_user(user: dict) -> Channel | None:
     stream = user.get("stream")

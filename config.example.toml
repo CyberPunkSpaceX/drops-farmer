@@ -5,7 +5,7 @@
 data_dir = "data"          # tokens + logs live here. Do NOT share or commit this folder.
 refresh_minutes = 15       # re-check campaigns (and auto-claim) this often while watching
 idle_minutes = 5           # nap length when there's nothing to mine
-stall_minutes = 20         # no progress for this long -> abandon the channel, try another
+stall_minutes = 45         # no progress for this long -> abandon the channel, try another
 log_level = "INFO"         # DEBUG if you enjoy reading walls of JSON
 discord_webhook = ""       # optional: ping a Discord channel on every claim
 proxy = ""                 # optional: e.g. "http://127.0.0.1:8080"

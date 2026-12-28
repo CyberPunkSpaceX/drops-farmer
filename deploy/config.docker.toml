@@ -5,7 +5,7 @@
 data_dir = "/data"
 refresh_minutes = 15
 idle_minutes = 5
-stall_minutes = 20
+stall_minutes = 45
 log_level = "INFO"
 status_port = 8089
 discord_webhook = ""

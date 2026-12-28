@@ -919,3 +919,15 @@ def test_every_page_and_api_answers(tmp_path):
         assert (await _http(port, "POST", "/games", b"", h))[0] == 405
         server.close()
     asyncio.run(go())
+
+
+def test_twitch_minute_watched_payload():
+    import base64, json as _json
+    ch = Channel(id="9", login="junin", game_id="263490", game_name="Rust", stream_id="555")
+    ev = _json.loads(base64.b64decode(twitch.minute_watched_payload(ch, "42")))[0]
+    assert ev["event"] == "minute-watched"
+    p = ev["properties"]
+    assert (p["broadcast_id"], p["channel_id"], p["channel"], p["user_id"], p["game_id"]) == \
+        ("555", "9", "junin", "42", "263490")
+    assert twitch.SPADE_RE.search('x "spade_url":"https://video-edge-1.abc.ttvnw.net/v1/segment?x=1" y').group(1) \
+        == "https://video-edge-1.abc.ttvnw.net/v1/segment?x=1"

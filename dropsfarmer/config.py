@@ -59,7 +59,7 @@ class Config:
     data_dir: Path = Path("data")
     refresh_minutes: float = 15.0      # how often to refetch campaigns while watching
     idle_minutes: float = 5.0          # nap length when there's nothing to mine
-    stall_minutes: float = 20.0        # no progress for this long -> ditch the channel
+    stall_minutes: float = 45.0        # no progress for this long -> ditch the channel
     log_level: str = "INFO"
     discord_webhook: str = ""
     proxy: str = ""
@@ -133,7 +133,7 @@ def load_config(path: str | os.PathLike | None) -> Config:
         data_dir=data_dir,
         refresh_minutes=float(general.get("refresh_minutes", 15)),
         idle_minutes=float(general.get("idle_minutes", 5)),
-        stall_minutes=float(general.get("stall_minutes", 20)),
+        stall_minutes=float(general.get("stall_minutes", 45)),
         log_level=str(general.get("log_level", "INFO")).upper(),
         discord_webhook=str(general.get("discord_webhook", "")),
         proxy=str(general.get("proxy", "")),
