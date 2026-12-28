@@ -136,33 +136,40 @@ async function sendKick(acct, token){
   refresh();
 }
 
-const cards = {};
+const cards = {}, needed = {};
 function card(key, p){
   const acct = p.account_name || 'default', title = p.platform === 'kick' ? 'Kick' : 'Twitch';
   const label = acct === 'default' ? title : title + ' · ' + acct;
   const sec = el('div', {class: 'in'}, el('p', {id: 'state-' + key, class: 'muted', text: 'Checking...'}));
   if (p.proxy) sec.append(el('p', {class:'muted', text: 'Routed through ' + p.proxy}));
   if (p.platform === 'twitch') {
-    const box = el('div', {id: 'code-' + key, hidden: ''},
-      el('ol', {}, el('li', {}, 'Open ', el('a', {id: 'link-' + key, target: '_blank', rel: 'noopener'}), ' (log in to Twitch as this account there).'),
-        el('li', {}, 'Type this code:', el('div', {class: 'code', id: 'ucode-' + key})),
-        el('li', {html: 'Click <b>Activate</b>. This page notices by itself within a few seconds.'})));
-    sec.append(box, el('p', {class: 'muted', text: 'The farmer asks Twitch for a code whenever this account has no valid login.'}));
+    sec.append(el('details', {id: 'guide-' + key}, el('summary', {text: 'How to log in to Twitch'}),
+      el('ol', {}, el('li', {}, 'Open ', el('a', {id: 'link-' + key, target: '_blank', rel: 'noopener', href: 'https://www.twitch.tv/activate', text: 'https://www.twitch.tv/activate'}), ' and log in to Twitch as this account. Any device works, your phone too.'),
+        el('li', {}, 'Type this code there:', el('div', {class: 'code', id: 'ucode-' + key, hidden: ''}), el('div', {class: 'muted', id: 'nocode-' + key})),
+        el('li', {html: 'Click <b>Activate</b>, and approve the login if Twitch asks.'}),
+        el('li', {text: 'Come back here. Within a few seconds this card says "Logged in as ...".'})),
+      el('p', {class: 'muted', text: 'A code lasts about 30 minutes. If it runs out, a new one appears here by itself.'})));
   } else {
     const a = el('a', {class: 'btn', style: 'cursor:grab', text: 'Send Kick login' + (acct === 'default' ? '' : ' (' + acct + ')')}); a.href = bookmarklet(acct);
     // Clicking it here does nothing useful: it has to be bookmarked, then clicked while on kick.com
     a.onclick = (ev) => { ev.preventDefault(); show(document.getElementById('kick-result-' + acct), false,
       "Don't click it here. Drag it onto your bookmarks bar (Firefox: Ctrl+Shift+B shows the bar, or right-click the button > Bookmark Link), then click the bookmark while you're on kick.com."); };
-    const ta = el('textarea', {id: 'kick-token-' + acct, placeholder: 'session_token value', autocomplete: 'off', spellcheck: 'false'});
+    const ta = el('textarea', {id: 'kick-token-' + acct, placeholder: 'Paste the session_token value here', 'aria-label': 'Kick session_token value', autocomplete: 'off', spellcheck: 'false'});
     const btn = el('button', {text: 'Save Kick login'}); btn.onclick = () => { const t = ta.value.trim(); if (t) sendKick(acct, t); };
-    sec.append(
-      el('ol', {}, el('li', {}, 'Drag this button onto your bookmarks bar (one time only): ', a),
-        el('li', {html: 'Go to <a href="https://kick.com" target="_blank" rel="noopener">kick.com</a> and log in as this account.'}),
-        el('li', {html: 'While on kick.com, click the bookmark. A new tab opens here and says &quot;Logged in as ...&quot;.'})),
-      el('p', {id: 'kick-result-' + acct, class: 'muted'}),
-      el('details', {id: 'kick-paste-' + acct}, el('summary', {text: "Bookmark didn't work? Paste the token instead"}),
-        el('p', {class: 'muted', html: 'On kick.com press F12, then open <b>Storage</b> (Firefox) or <b>Application</b> (Chrome/Edge) → Cookies → https://kick.com. Copy the value of <code>session_token</code> and paste it here.'}),
-        ta, el('p', {}, btn)));
+    sec.append(el('p', {id: 'kick-result-' + acct, class: 'muted', role: 'status'}),
+      el('details', {id: 'guide-' + key, 'data-kick': acct}, el('summary', {text: 'How to log in to Kick'}),
+        el('p', {class: 'muted', text: 'Kick has no code login, so you copy one cookie from your browser. Do this on a computer.'}),
+        el('ol', {}, el('li', {html: 'Open <a href="https://kick.com" target="_blank" rel="noopener">kick.com</a> and log in as this account.'}),
+          el('li', {html: 'Stay on that tab and press <b>F12</b> (Mac: Cmd + Option + I). A panel opens.'}),
+          el('li', {html: 'Find the cookies:<ul><li><b>Firefox:</b> <b>Storage</b> tab → <b>Cookies</b> → <b>https://kick.com</b></li><li><b>Chrome or Edge:</b> <b>Application</b> tab → <b>Cookies</b> → <b>https://kick.com</b></li></ul>Tab missing? Click the <b>»</b> at the end of the tab row.'}),
+          el('li', {html: 'Find the row named <code>session_token</code>, double-click its <b>Value</b> and copy all of it (Ctrl + C).'}),
+          el('li', {html: 'Paste it below and click <b>Save Kick login</b>. This card then says &quot;Logged in as ...&quot;.'})),
+        ta, el('p', {}, btn),
+        el('p', {class: 'muted', text: 'Treat that value like a password: paste it here and nowhere else. Logging out on kick.com can end this login too, so just close the tab when you\'re done.'}),
+        el('details', {}, el('summary', {text: 'Shortcut: use a bookmark instead'}),
+          el('ol', {}, el('li', {}, 'Drag this button onto your bookmarks bar (one time only): ', a),
+            el('li', {text: 'On kick.com, logged in as this account, click the bookmark. A new tab opens here and logs the farmer in.'})),
+          el('p', {class: 'muted', text: 'Some browsers hide the cookie from bookmarks. If so, this page tells you and you use the steps above.'}))));
   }
   return el('section', {}, el('h2', {}, plat(p.platform), ' ' + label), sec);
 }
@@ -176,11 +183,18 @@ async function refresh(){
     const st = document.getElementById('state-' + key);
     if (p.account) show(st, true, 'Logged in as ' + p.account + ' (' + p.state + ')');
     else show(st, false, p.state + (p.error ? ': ' + p.error : ''));
+    // Open the guide when a login is needed and fold it away once logged in, but only when that changes,
+    // so it never fights someone who opened or closed it by hand.
+    const need = !p.account && (!!p.login || /^needs login/.test(p.state || ''));
+    const guide = document.getElementById('guide-' + key);
+    if (need && !needed[key]) guide.open = true; else if (p.account && needed[key]) guide.open = false;
+    if (need || p.account) needed[key] = need;
     if (p.platform === 'twitch') {
-      const box = document.getElementById('code-' + key);
-      if (p.login) { box.hidden = false; const l = document.getElementById('link-' + key);
-        l.href = p.login.uri; l.textContent = p.login.uri; document.getElementById('ucode-' + key).textContent = p.login.code; }
-      else box.hidden = true;
+      const code = document.getElementById('ucode-' + key), none = document.getElementById('nocode-' + key);
+      code.hidden = !p.login; none.hidden = !!p.login;
+      if (p.login) { const l = document.getElementById('link-' + key); l.href = l.textContent = p.login.uri; code.textContent = p.login.code; }
+      else none.textContent = p.account ? "No code right now, because you're already logged in. One appears here when Twitch wants a new login."
+        : 'Waiting for a code from Twitch. It appears here by itself, and a failed try is repeated after 10 minutes.';
     }
   }
   if (!Object.keys(cards).length) root.textContent = 'No accounts are enabled in this farmer.';
@@ -194,9 +208,9 @@ if (location.hash.includes('kick=')) {
   const acct = new URLSearchParams(location.hash.slice(1)).get('acct') || 'default';
   history.replaceState(null, '', location.pathname);
   refresh().then(() => {
-    const d = document.getElementById('kick-paste-' + acct); if (d) d.open = true;
+    const d = [...document.querySelectorAll('[data-kick]')].find(x => x.dataset.kick === acct); if (d) d.open = true;
     show(document.getElementById('kick-result-' + acct) || document.getElementById('global-result'), false,
-      "Kick doesn't let bookmarks read its login cookie in this browser. Use the paste box below instead (takes 30 seconds).");
+      "Kick doesn't let bookmarks read its login cookie in this browser. Follow the steps below instead (takes a minute).");
   });
 } else { refresh(); }
 setInterval(refresh, 4000);
@@ -205,7 +219,7 @@ setInterval(refresh, 4000);
 
 LOGIN_BODY = f"""
 <h1>{icon("user")} Accounts &amp; Login</h1>
-<p class="sub">Which Twitch and Kick accounts the farmer uses. Logins are saved in the farmer's data volume and never leave this server.</p>
+<p class="sub">Which Twitch and Kick accounts the farmer uses. Logins are saved in the farmer's data volume and never leave this server. When one needs a new login, its steps open below by themselves.</p>
 <p id="global-result" class="muted" role="status"></p>
 <div id="accounts"></div>
 <p class="muted">Anyone who can open this page can log the farmer into a different account, so keep it LAN/VPN-only.</p>
