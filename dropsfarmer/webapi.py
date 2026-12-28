@@ -10,6 +10,7 @@ from typing import Any, Awaitable, Callable
 from .alerts import CHANNELS, AlertError, Alerts
 from .extras import FreeGames, Steam
 from .games import Skips
+from .vpn import Vpn
 
 Handler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 CLIENT_ERRORS = (ValueError, AlertError)
@@ -20,7 +21,7 @@ def _ok(message: str) -> dict[str, Any]:
 
 
 def build_api(status: Any, alerts: Alerts, free: FreeGames, steam: Steam,
-              skips: Skips) -> dict[tuple[str, str], Handler]:
+              skips: Skips, crew: Any = None, vpn: Vpn | None = None) -> dict[tuple[str, str], Handler]:
     async def get_alerts(_: dict) -> dict:
         return alerts.public()
 
@@ -76,6 +77,32 @@ def build_api(status: Any, alerts: Alerts, free: FreeGames, steam: Steam,
         ("POST", "/api/steam/sync"): sync, ("POST", "/api/steam/disconnect"): disconnect,
         ("POST", "/api/skip"): skip,
     }
+
+    vpn = vpn or Vpn()
+
+    async def get_vpn(_: dict) -> dict:
+        return vpn.public()
+
+    async def check_vpn(_: dict) -> dict:
+        return _ok(await vpn.check())
+
+    api["GET", "/api/vpn"], api["POST", "/api/vpn/check"] = get_vpn, check_vpn
+
+    if crew is not None:
+        async def add_account(data: dict) -> dict:
+            name = await crew.add(str(data.get("platform", "")), data.get("name", ""), data.get("games") or [])
+            return _ok(f"Added {name}. Log it in below.")
+
+        async def remove_account(data: dict) -> dict:
+            await crew.remove(str(data.get("platform", "")), str(data.get("name", "")))
+            return _ok("Removed, and its saved login deleted.")
+
+        async def account_games(data: dict) -> dict:
+            await crew.set_games(str(data.get("platform", "")), str(data.get("name", "")), data.get("games") or [])
+            return _ok("Saved. The farmer is re-choosing what to watch.")
+
+        api.update({("POST", "/api/accounts/add"): add_account, ("POST", "/api/accounts/remove"): remove_account,
+                    ("POST", "/api/accounts/games"): account_games})
     for ch in CHANNELS:
         api["POST", f"/api/alerts/{ch}"] = set_channel(ch)
         api["POST", f"/api/alerts/{ch}/test"] = test_channel(ch)

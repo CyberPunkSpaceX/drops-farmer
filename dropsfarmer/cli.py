@@ -11,14 +11,16 @@ import sys
 from logging.handlers import RotatingFileHandler
 
 from . import __version__
+from .accounts import AccountBook, Crew
 from .alerts import Alerts
-from .config import Config, Store, load_config, mask_proxy
+from .config import Config, PlatformConfig, Store, load_config
 from .extras import FreeGames, Steam
 from .games import GameSettings, Skips
 from .engine import Farmer, Platform, claimable, rank_campaigns
 from .http import Http
 from .status import Status, serve
 from .util import fmt_minutes, now
+from .vpn import Vpn
 from .webapi import build_api
 
 BANNER = r"""
@@ -83,15 +85,19 @@ def make_platforms(config: Config, which: str | None, account: str | None = None
             continue
         if not (getattr(config, name).enabled or which == name):
             continue
-        if name == "twitch":
-            from .twitch import TwitchPlatform as cls
-        else:
-            from .kick import KickPlatform as cls  # type: ignore[assignment]
-        for acct in config.accounts_for(name):
+        for acct in config.accounts_for(name) + AccountBook(store, config).cfgs(name):
             if account and acct.account != account:
                 continue
-            out.append(cls(acct, config, store))
+            out.append(make_platform(name, acct, config, store))
     return out
+
+
+def make_platform(name: str, acct: PlatformConfig, config: Config, store: Store) -> Platform:
+    if name == "twitch":
+        from .twitch import TwitchPlatform
+        return TwitchPlatform(acct, config, store)
+    from .kick import KickPlatform
+    return KickPlatform(acct, config, store)
 
 
 def _pcfg(config: Config, p: Platform):
@@ -119,24 +125,24 @@ async def cmd_run(config: Config, which: str | None) -> int:
     free = FreeGames(store, hook_http, alerts)
     status = Status(store)
     status.alerts, status.free = alerts, free
-    status.api = build_api(status, alerts, free, Steam(store, hook_http), skips)
-    server = None
-    if config.status_port:
-        server = await serve(status, config.status_port)
     games = GameSettings(store)
     status.games = games
     for name in ("twitch", "kick"):
         pc = getattr(config, name)
         status.config_games[name] = {"mode": "only" if pc.priority_only else "all",
                                      "priority": list(pc.priority), "exclude": list(pc.exclude)}
-    farmers = [Farmer(p, _pcfg(config, p), config, alerts, status, games, skips, store) for p in platforms]
-    status.on_reselect.extend(f.request_reselect for f in farmers)
+    book = AccountBook(store, config)
+    crew = Crew(status, book, lambda name, acct: make_platform(name, acct, config, store),
+                lambda p, cfg: Farmer(p, cfg, config, alerts, status, games, skips, store),
+                _token_action, show=bool(config.status_port))
+    added = {(name, e["name"]) for name in book.data for e in book.data[name]}
+    farmers = [crew.make_farmer(p, _pcfg(config, p)) for p in platforms]
     for f in farmers:
-        if hasattr(f.p, "set_token"):
-            status.actions[f"kick_token:{f.p.account}"] = _token_action(f)
-        if config.status_port:
-            status.set(f.p.key, platform=f.p.name, account_name=f.p.account,
-                       proxy=mask_proxy(getattr(f.p, "proxy", "")))
+        crew.enlist(f, added=(f.p.name, f.p.account) in added)
+    status.api = build_api(status, alerts, free, Steam(store, hook_http), skips, crew, Vpn(config.proxy))
+    server = None
+    if config.status_port:
+        server = await serve(status, config.status_port)
     interactive = sys.stdin.isatty()
     if interactive:
         # log in one at a time so terminal prompts don't trample each other
@@ -148,6 +154,7 @@ async def cmd_run(config: Config, which: str | None) -> int:
             except Exception as exc:
                 logging.getLogger("dropsfarmer").error("%s login failed: %s", m.p.key, exc)
                 await m.p.close()
+                crew.farmers.pop(m.p.key, None)
         farmers = ready
         if not farmers:
             return 1
@@ -157,8 +164,7 @@ async def cmd_run(config: Config, which: str | None) -> int:
 
     def _stop(*_: object) -> None:
         logging.getLogger("dropsfarmer").info("Shutting down. The streams will miss you (they won't).")
-        for m in farmers:
-            m.stop.set()
+        crew.stop()
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
@@ -169,10 +175,9 @@ async def cmd_run(config: Config, which: str | None) -> int:
     # the free games feed only exists for the web page and its alerts
     extras = asyncio.ensure_future(free.run(stop_extras)) if config.status_port else None
     try:
-        results = await asyncio.gather(*(m.run(interactive=False) for m in farmers), return_exceptions=True)
-        for m, r in zip(farmers, results):
-            if isinstance(r, Exception):
-                logging.getLogger("dropsfarmer").error("%s farmer died: %s", m.p.key, r)
+        for m in farmers:
+            crew.start(m)
+        await crew.run()
     finally:
         stop_extras.set()
         if extras is not None:

@@ -1,3 +1,4 @@
+import re
 import asyncio
 from datetime import timedelta
 from pathlib import Path
@@ -932,3 +933,107 @@ def test_twitch_minute_watched_payload():
         ("555", "9", "junin", "42", "263490")
     assert twitch.SPADE_RE.search('x "spade_url":"https://video-edge-1.abc.ttvnw.net/v1/segment?x=1" y').group(1) \
         == "https://video-edge-1.abc.ttvnw.net/v1/segment?x=1"
+
+
+# ------------------------------------------------------------------ added accounts + VPN page
+def _crew(tmp_path, config=None):
+    from dropsfarmer.accounts import AccountBook, Crew
+    from dropsfarmer.config import Config, Store
+    from dropsfarmer.engine import Farmer
+    from dropsfarmer.games import GameSettings
+    from dropsfarmer.status import Status
+    config, store, st = config or Config(data_dir=tmp_path), Store(tmp_path), Status()
+    games = GameSettings(store)
+
+    def platform(name, cfg):
+        p = FakePlatform()
+        p.name, p.account, p.closed, p.forgot = name, cfg.account, False, False
+
+        async def close():
+            p.closed = True
+        p.close, p.logout = close, lambda: setattr(p, "forgot", True)
+        return p
+    return Crew(st, AccountBook(store, config), platform,
+                lambda p, cfg: Farmer(p, cfg, config, status=st, games=games), lambda f: None), st
+
+
+def test_accounts_join_and_leave_while_farming(tmp_path):
+    async def go():
+        crew, st = _crew(tmp_path)
+        cfg = crew.book.config.twitch
+        main = crew.make_farmer(crew.make_platform("twitch", cfg), cfg)
+        crew.enlist(main)
+        crew.start(main)
+        runner = asyncio.ensure_future(crew.run())
+        assert await crew.add("twitch", " EVE-2 ", ["EVE Online", "eve online"]) == "eve-2"
+        await asyncio.sleep(0.05)
+        alt = crew.farmers["twitch:eve-2"]
+        assert st.platforms["twitch:eve-2"]["account"] == "tester" and st.platforms["twitch:eve-2"]["added"]
+        assert alt.pcfg().priority == ["EVE Online"] and alt.pcfg().priority_only
+        assert "EVE Online" in st.tracked() and main.pcfg().priority == []
+        await crew.set_games("twitch", "eve-2", [])
+        assert alt.pcfg().priority_only is False
+        for bad in (("twitch", "eve-2"), ("twitch", "default"), ("twitch", "../x"), ("youtube", "a")):
+            with pytest.raises(ValueError):
+                await crew.add(*bad, [])
+        with pytest.raises(ValueError):
+            await crew.remove("twitch", "default")
+        await crew.remove("twitch", "eve-2")
+        assert alt.p.closed and alt.p.forgot and "twitch:eve-2" not in st.platforms
+        assert not main.p.closed and not runner.done()
+        crew.stop()
+        await asyncio.wait_for(runner, 5)
+        assert main.p.closed
+    asyncio.run(go())
+
+
+def test_added_accounts_survive_a_restart_and_never_inherit_logins(tmp_path):
+    from dropsfarmer.accounts import AccountBook
+    from dropsfarmer.cli import make_platforms
+    from dropsfarmer.config import Config, Store
+    cfg = Config(data_dir=tmp_path, kick=PlatformConfig(extra={"session_token": "main-secret-token", "x": 1}))
+    AccountBook(Store(tmp_path), cfg).add("kick", "rust-2", ["Rust"])
+    main, alt = make_platforms(cfg, "kick")
+    assert (main.key, alt.key, alt.store_key) == ("kick", "kick:rust-2", "kick-rust-2")
+    assert main.token == "main-secret-token" and alt.token == ""
+    # a platform that's switched off for a while keeps its saved accounts
+    off = Config(data_dir=tmp_path, kick=PlatformConfig(enabled=False))
+    AccountBook(Store(tmp_path), off).add("twitch", "eve-2", [])
+    assert [a.account for a in AccountBook(Store(tmp_path), cfg).cfgs("kick")] == ["rust-2"]
+    with pytest.raises(ValueError):
+        AccountBook(Store(tmp_path), off).add("kick", "more", [])
+
+
+def test_vpn_check_and_guide(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from dropsfarmer.vpn import PROVIDERS, PROXY, Vpn
+    exits = {PROXY: "ip=9.9.9.9\nloc=CA\n", None: "ip=1.1.1.1\nloc=CA\n"}
+
+    class Net:
+        def __init__(self, proxy=None, timeout=0):
+            self.proxy = proxy
+
+        async def request(self, *a, **k):
+            if exits[self.proxy] is None:
+                raise OSError("proxy down")
+            return SimpleNamespace(text=exits[self.proxy])
+
+        async def close(self):
+            pass
+    assert "9.9.9.9 (CA)" in asyncio.run(Vpn(PROXY, Net).check())
+    exits[None] = exits[PROXY]
+    with pytest.raises(ValueError, match="normal address"):
+        asyncio.run(Vpn(PROXY, Net).check())
+    exits[PROXY] = None
+    with pytest.raises(ValueError, match="nothing is farming"):
+        asyncio.run(Vpn(PROXY, Net).check())
+    with pytest.raises(ValueError, match="isn't switched on"):
+        asyncio.run(Vpn("", Net).check())
+    assert "secret" not in str(Vpn("http://u:secret@h:1").public())
+    assert len({p["id"] for p in PROVIDERS}) == len(PROVIDERS) and PROVIDERS[0]["id"] == "nordvpn"
+    for p in PROVIDERS:
+        assert all(re.fullmatch(r"(# )?[A-Z_]+='[^']+'.*", line) for line in p["env"].splitlines())
+    monkeypatch.setenv("DROPSFARMER_PROXY", PROXY)
+    f = tmp_path / "c.toml"
+    f.write_text("")
+    assert load_config(f).proxy == PROXY

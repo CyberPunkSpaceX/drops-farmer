@@ -13,8 +13,9 @@ from typing import Any
 from . import __version__
 from .pages import (ALERTS_BODY, ALERTS_JS, DASHBOARD_JS, FREE_BODY, FREE_JS, GAMES_JS, HISTORY_BODY,
                     HISTORY_JS, INVENTORY_BODY, INVENTORY_JS, LIBRARY_BODY, MYGAMES_BODY, STEAM_BODY,
-                    STEAM_JS, icon, render_dashboard, render_page)
+                    STEAM_JS, VPN_BODY, VPN_JS, icon, render_dashboard, render_page)
 from .util import now
+from .vpn import COMPOSE
 from .webapi import CLIENT_ERRORS
 
 log = logging.getLogger("dropsfarmer.status")
@@ -66,6 +67,9 @@ class Status:
         for platform in {p.get("platform") for p in self.platforms.values() if p.get("platform")}:
             picks = (self.games.get(platform) if self.games is not None else None) or self.config_games.get(platform) or {}
             for g in picks.get("priority") or []:
+                out.setdefault(norm(g), g)
+        for p in self.platforms.values():   # accounts with their own game list
+            for g in p.get("games") or []:
                 out.setdefault(norm(g), g)
         return list(out.values())
 
@@ -136,6 +140,20 @@ async function sendKick(acct, token){
   refresh();
 }
 
+const split = v => v.split(',').map(s => s.trim()).filter(Boolean);
+function manage(platform, name, games){
+  const g = el('input', {type:'text', value: games.join(', '), placeholder:'Same as the Game Library'}), rm = el('button', {class:'sm ghost', text:'Remove account'});
+  const save = el('button', {class:'sm', text:'Save games', onclick: async () => { const j = await post('/api/accounts/games', {platform, name, games: split(g.value)}); toast(j.ok, j.message); }});
+  let armed = false;
+  rm.onclick = async () => {
+    if (!armed) { armed = true; rm.textContent = 'Really remove it and delete its login?'; setTimeout(() => { armed = false; rm.textContent = 'Remove account'; }, 5000); return; }
+    rm.disabled = true; const j = await post('/api/accounts/remove', {platform, name}); toast(j.ok, j.message); rm.disabled = false; refresh(); };
+  return el('div', {}, el('h3', {text:'Games for this account'}), el('label', {class:'f'}, 'Game names, separated by commas. Leave empty to use the Game Library.', g), el('div', {class:'acts'}, save, rm));
+}
+document.getElementById('addform').onsubmit = async ev => { ev.preventDefault(); const f = ev.target;
+  const j = await post('/api/accounts/add', {platform: f.platform.value, name: f.nick.value, games: split(f.games.value)});
+  show(document.getElementById('add-result'), j.ok, j.message); if (j.ok) f.nick.value = ''; refresh(); };
+
 const cards = {}, needed = {};
 function card(key, p){
   const acct = p.account_name || 'default', title = p.platform === 'kick' ? 'Kick' : 'Twitch';
@@ -171,17 +189,22 @@ function card(key, p){
             el('li', {text: 'On kick.com, logged in as this account, click the bookmark. A new tab opens here and logs the farmer in.'})),
           el('p', {class: 'muted', text: 'Some browsers hide the cookie from bookmarks. If so, this page tells you and you use the steps above.'}))));
   }
+  if (p.added) sec.append(manage(p.platform, acct, p.games || []));
   return el('section', {}, el('h2', {}, plat(p.platform), ' ' + label), sec);
 }
 
 async function refresh(){
   let s; try { s = await (await fetch('/api/status', {cache:'no-store'})).json(); } catch (e) { return; }
-  const root = document.getElementById('accounts');
+  const root = document.getElementById('accounts'), seen = {};
+  for (const key of Object.keys(cards)) if (!s.platforms[key]) { cards[key].remove(); delete cards[key]; delete needed[key]; }
   for (const [key, p] of Object.entries(s.platforms)) {
     if (!p.platform) continue;
     if (!cards[key]) { cards[key] = card(key, p); root.append(cards[key]); }
     const st = document.getElementById('state-' + key);
-    if (p.account) show(st, true, 'Logged in as ' + p.account + ' (' + p.state + ')');
+    const who = p.platform + ':' + (p.account || '').toLowerCase(), twin = p.account && seen[who];
+    if (p.account) seen[who] = seen[who] || p.account_name || 'default';
+    if (twin) show(st, false, 'Logged in as ' + p.account + ', the same account as "' + twin + '". You were probably still logged in to that one in your browser. Remove this entry, log out of ' + (TITLES[p.platform]) + ' in the browser, and add it again.');
+    else if (p.account) show(st, true, 'Logged in as ' + p.account + ' (' + p.state + ')');
     else show(st, false, p.state + (p.error ? ': ' + p.error : ''));
     // Open the guide when a login is needed and fold it away once logged in, but only when that changes,
     // so it never fights someone who opened or closed it by hand.
@@ -222,6 +245,19 @@ LOGIN_BODY = f"""
 <p class="sub">Which Twitch and Kick accounts the farmer uses. Logins are saved in the farmer's data volume and never leave this server. When one needs a new login, its steps open below by themselves.</p>
 <p id="global-result" class="muted" role="status"></p>
 <div id="accounts"></div>
+<section><h2>Add another account</h2><div class="in">
+<p>One Twitch or Kick login delivers to one game account per game. So one login can cover one EVE account <b>and</b> one Rust account, and each extra EVE or Rust account needs a login of its own.</p>
+<form id="addform" class="addacct"><label class="f">Site<select name="platform"><option value="twitch">Twitch</option><option value="kick">Kick</option></select></label>
+<label class="f">Nickname<input type="text" name="nick" required maxlength="32" placeholder="eve-2" autocomplete="off"></label>
+<label class="f">Only farm these games (optional)<input type="text" name="games" placeholder="EVE Online, Rust" autocomplete="off"></label>
+<button>Add account</button></form>
+<p id="add-result" class="muted" role="status"></p>
+<details><summary>Which game account gets the drops?</summary><ol>
+<li>In your browser, log in to Twitch or Kick as the login you're adding. A private window per account keeps them apart.</li>
+<li>In that same window, link the game account: <a href="https://twitch.facepunch.com/connect" target="_blank" rel="noopener">Rust on Twitch</a>, <a href="https://kick.facepunch.com/connect" target="_blank" rel="noopener">Rust on Kick</a>, or the Connect link on EVE's campaign at <a href="https://www.twitch.tv/drops/campaigns" target="_blank" rel="noopener">twitch.tv/drops</a>. Check that the right Steam or EVE account is logged in before you confirm.</li>
+<li>EVE items arrive in the Redeeming section of that EVE account. Rust skins arrive in that Steam inventory.</li></ol></details>
+<p class="muted">Only add accounts that are yours. Automated watching probably breaks the Twitch and Kick rules, and every account you add can be banned for it.</p>
+</div></section>
 <p class="muted">Anyone who can open this page can log the farmer into a different account, so keep it LAN/VPN-only.</p>
 """
 
@@ -235,6 +271,7 @@ PAGES = {
     "/steam": ("Steam", STEAM_BODY, STEAM_JS),
     "/alerts": ("Alerts", ALERTS_BODY, ALERTS_JS),
     "/login": ("Accounts & Login", LOGIN_BODY, LOGIN_JS),
+    "/vpn": ("VPN", VPN_BODY, VPN_JS),
 }
 
 
@@ -356,6 +393,8 @@ async def serve(status: Status, port: int, host: str = "0.0.0.0") -> asyncio.bas
                 code, ctype, out = 405, "text/plain", b"nothing to post here"
             elif path == "/healthz":
                 code, ctype, out = 200, "text/plain", b"ok"
+            elif path == "/vpn/compose.yml":
+                code, ctype, out = 200, "text/plain; charset=utf-8", COMPOSE.encode()
             elif path == "/api/status":
                 code, ctype, out = 200, "application/json", json.dumps(status.snapshot()).encode()
             elif path == "/" or path in PAGES:
