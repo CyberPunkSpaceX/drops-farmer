@@ -114,7 +114,7 @@ class Status:
                                   "unlinked": False, "link_url": "", "live": False})
             saved = self.games.get(platform) if self.games is not None else None
             out[platform] = {"games": games, "saved": bool(saved),
-                             "settings": saved or self.config_games.get(platform, {"mode": "all", "priority": [], "exclude": []})}
+                             "settings": {"mode": "all", "priority": [], "exclude": [], **self.config_games.get(platform, {}), **(saved or {})}}
         return out
 
 

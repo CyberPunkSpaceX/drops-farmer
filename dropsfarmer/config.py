@@ -11,6 +11,9 @@ from pathlib import Path
 from typing import Any
 
 
+ORDERS = ("priority", "soonest")
+
+
 @dataclass
 class PlatformConfig:
     enabled: bool = True
@@ -34,6 +37,14 @@ class PlatformConfig:
     proxy: str = ""
     # Set for accounts with their own game list: farm only these, whatever /games says.
     own_games: list[str] = field(default_factory=list)
+    # "priority" = your game order first; "soonest" = whatever expires first, if it can still be finished.
+    order: str = "priority"
+    # Accounts on this platform farm a game one after another instead of all at once.
+    take_turns: bool = False
+
+    def __post_init__(self) -> None:
+        if self.order not in ORDERS:
+            raise ValueError(f"order must be one of {ORDERS}, not {self.order!r}")
 
     def wants_game(self, game_name: str) -> bool:
         name = _norm(game_name)
@@ -76,7 +87,7 @@ class Config:
 
 
 _PLATFORM_KEYS = {"enabled", "priority", "priority_only", "exclude", "channel_blacklist",
-                  "include_unlinked", "skip_impossible", "proxy"}
+                  "include_unlinked", "skip_impossible", "proxy", "order", "take_turns"}
 ACCOUNT_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
 

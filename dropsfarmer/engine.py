@@ -87,6 +87,19 @@ class Campaign:
         drops = self.earnable_drops(at, skip_impossible)
         return min(drops, key=lambda d: d.remaining_minutes) if drops else None
 
+    def finishable(self, at: datetime | None = None) -> bool:
+        """Can every reward that's left still be earned before it expires?"""
+        at = at or now()
+        by_id = {d.id: d for d in self.drops}
+
+        def needed(d: Drop, path: frozenset[str] = frozenset()) -> float:
+            if d.done or d.id in path:
+                return 0.0
+            before = [needed(by_id[p], path | {d.id}) for p in d.preconditions if p in by_id]
+            return d.remaining_minutes + max(before, default=0.0)   # chained drops run one after another
+        return all(needed(d) <= (min(d.ends_at, self.ends_at) - max(at, d.starts_at)).total_seconds() / 60
+                   for d in self.drops if not d.done)
+
     @property
     def minutes_total(self) -> float:
         return sum(d.current_minutes for d in self.drops)
@@ -184,7 +197,10 @@ class Platform(abc.ABC):
 
 def rank_campaigns(campaigns: list[Campaign], cfg: PlatformConfig,
                    at: datetime | None = None) -> list[Campaign]:
-    """Campaigns worth mining, best first: config priority, then whichever ends soonest."""
+    """Campaigns worth mining, best first: config priority, then whichever ends soonest.
+
+    With order = "soonest" the end date decides. Campaigns that can only be finished in part
+    come after all the ones that can be finished completely."""
     at = at or now()
     picked = []
     for c in campaigns:
@@ -195,6 +211,8 @@ def rank_campaigns(campaigns: list[Campaign], cfg: PlatformConfig,
         if c.next_drop(at, cfg.skip_impossible) is None:
             continue
         picked.append(c)
+    if cfg.order == "soonest":
+        return sorted(picked, key=lambda c: (not c.finishable(at), c.ends_at, cfg.game_rank(c.game_name), c.name))
     return sorted(picked, key=lambda c: (cfg.game_rank(c.game_name), c.ends_at, c.name))
 
 
@@ -264,8 +282,9 @@ def claimable(campaigns: list[Campaign]) -> list[tuple[Campaign, Drop]]:
 class Farmer:
     def __init__(self, platform: Platform, cfg: PlatformConfig, config: Config,
                  notifier: Any = None, status: Any = None, games: Any = None, skips: Any = None,
-                 seen: Any = None):
+                 seen: Any = None, turns: Any = None):
         self.p = platform
+        self.turns = turns            # games.Turns shared by all farmers, or None
         self.status = status
         self.cfg = cfg
         self.config = config
@@ -476,7 +495,12 @@ class Farmer:
                 self._login_alerted = False
                 await self._mine()
         finally:
+            self._release()
             await self.p.close()
+
+    def _release(self, keep: str | None = None) -> None:
+        if self.turns is not None:
+            self.turns.release(self, keep)
 
     async def _mine(self) -> None:
         """Mine until stopped, or until the platform says our login died."""
@@ -487,6 +511,7 @@ class Farmer:
                 raise
             except LoginRequired as exc:
                 self.log.error("Login expired: %s", exc)
+                self._release()
                 await self.p.stop_watching()
                 self.current = None
                 self._st(state="needs login", error=str(exc), watching=None, account="")
@@ -494,6 +519,7 @@ class Farmer:
             except Exception as exc:
                 self.log.exception("Cycle crashed (%s). Rising from the grave in 60s.", exc)
                 self._st(state="error, retrying", error=str(exc), watching=None)
+                self._release()
                 await self.p.stop_watching()
                 self.current = None
                 if await sleep_or_stop(60, self.stop):
@@ -504,6 +530,9 @@ class Farmer:
         await self.refresh()
         cfg = self.pcfg()
         ranked = self._ranked(cfg)
+        turns = self.turns if cfg.take_turns else None
+        if not ranked or turns is None:
+            self._release()
         if not ranked:
             await self.p.stop_watching()
             self.current = None
@@ -518,15 +547,28 @@ class Farmer:
                           fmt_minutes(self.config.idle_minutes))
             await self._nap(self.config.idle_minutes * 60)
             return
+        blocked: dict[str, str] = {}   # game -> the account whose turn it is
         for campaign in ranked:
+            game = campaign.game_name
+            if turns is not None and not turns.take(self, self.p.name, game):
+                blocked[game] = turns.holder(self.p.name, game).p.account
+                continue
             channel = await self._pick_channel(campaign)
             if channel is None:
                 self.log.debug("No live channel for '%s' (%s).", campaign.name, campaign.game_name)
                 continue
+            self._release(keep=game)
             await self.watch(campaign, channel)
             return
         await self.p.stop_watching()
         self.current = None
+        self._release()
+        if blocked:
+            who = ", ".join(f"{game} ({acct} is on it)" for game, acct in blocked.items())
+            self._st(state=f"waiting for its turn: {who}", watching=None, error="")
+            self.log.info("Waiting for a turn: %s. Checking again in %s.", who, fmt_minutes(self.config.idle_minutes))
+            await self._nap(self.config.idle_minutes * 60)
+            return
         names = ", ".join(sorted({c.game_name for c in ranked}))
         self._st(state="waiting: no eligible streamer live", watching=None, error="")
         self.log.info("Campaigns exist (%s) but every eligible streamer is offline. Checking "

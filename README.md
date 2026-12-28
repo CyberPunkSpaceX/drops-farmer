@@ -182,6 +182,17 @@ edit it, and mount it over `/app/config.toml` as a docker config.
 Nightly backup: `sudo sh deploy/install-backup.sh` installs a systemd timer (04:45 UTC) that runs
 `deploy/backup.sh`, which tars the data volume to `/mnt/gluster/backups/drops-farmer` and keeps 30 days.
 
+## Farming order
+
+Two settings per platform on **My Games** (or `order` / `take_turns` under `[twitch]` and `[kick]`):
+
+- **What comes first**: `order = "priority"` works down your list. `order = "soonest"` goes by end date
+  instead. Campaigns that can still be finished completely come first. Ones with only some rewards
+  still in reach come last, and rewards that can't be finished in time are skipped.
+- **Take turns**: `take_turns = true` lets one account at a time farm a game. The next account starts
+  when it's finished, or when that account can't farm it (logged out, or no streamer live). Meanwhile
+  the others work on their other games. Off by default, because farming on all accounts at once is faster.
+
 ## The web pages
 
 The status port serves a small dashboard. There's no login on it, so keep it on your LAN or VPN.
