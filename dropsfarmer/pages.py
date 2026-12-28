@@ -38,6 +38,9 @@ button:hover,.btn:hover{background:var(--brand2)} button:disabled{opacity:.5;cur
 .ghost{background:rgba(255,255,255,.04);color:var(--fg);border-color:rgba(255,255,255,.18)} .ghost:hover{background:rgba(255,255,255,.12)}
 .green{background:var(--okbtn)} .green:hover{background:#157347} .sm{padding:4px 10px;font-size:13px}
 input[type=search],input[type=text],input[type=password],input[type=number],textarea{width:100%;padding:10px 12px;border:1px solid rgba(255,255,255,.16);border-radius:7px;background:#20202f;color:var(--fg);font:14px/1.4 inherit;font-family:inherit}
+select{width:100%;margin-top:5px;padding:10px 12px;border:1px solid rgba(255,255,255,.16);border-radius:7px;background:#20202f;color:var(--fg);font:14px/1.4 inherit;font-family:inherit}
+.cmd{position:relative;margin:8px 0} .cmd pre{margin:0;padding:12px 90px 12px 14px;background:var(--deep);border:1px solid var(--line);border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.6 ui-monospace,monospace} .cmd button{position:absolute;right:8px;top:8px;background:var(--card)}
+.addacct{display:grid;grid-template-columns:130px 1fr 1fr auto;gap:0 14px;align-items:end} .addacct button{margin-bottom:12px} @media (max-width:860px){.addacct{grid-template-columns:1fr}}
 textarea{min-height:70px;font-family:ui-monospace,monospace;font-size:13px} label.f{display:block;font-size:13px;margin:0 0 12px} label.f input{margin-top:5px} .two{display:grid;grid-template-columns:1fr 1fr;gap:0 16px}
 .badge{display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:700;padding:2px 8px;border-radius:5px;background:rgba(255,255,255,.08);white-space:nowrap}
 .badge.live{background:rgba(16,185,129,.2);color:var(--ok)} .badge.warn{background:rgba(251,191,36,.14);color:var(--warn);border:1px solid rgba(251,191,36,.35)}
@@ -80,6 +83,7 @@ _ICONS = {
     "chat": '<path d="M4 4h16v12H9l-5 4zM9 10h.01M15 10h.01"/>',
     "bell": '<path d="M6 17V10a6 6 0 0 1 12 0v7l2 1H4zM10 21h4"/>',
     "mail": '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 7 9-7"/>',
+    "shield": '<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/>',
     "user": '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-9 16-9 16 0"/>',
     "clock": '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
     "play": '<path d="M7 4l13 8-13 8z" fill="currentColor"/>',
@@ -100,7 +104,7 @@ NAV = [("/", "home", "Dashboard"), ("/games", "library", "Game Library"), ("/my-
        ("/inventory", "bag", "Inventory"), ("/history", "clock", "Claim History"),
        ("/free-games", "gift", "Free Games"), ("/steam", "steam", "Steam"),
        ("", "", "NOTIFICATIONS"), ("/alerts", "bell", "Alerts"),
-       ("", "", "ACCOUNTS"), ("/login", "user", "Accounts & Login")]
+       ("", "", "ACCOUNTS"), ("/login", "user", "Accounts & Login"), ("/vpn", "shield", "VPN")]
 
 
 def esc(v: Any) -> str:
@@ -530,4 +534,58 @@ async function load(){ const d = await get('/api/alerts');
   document.getElementById('channels').replaceChildren(...Object.keys(CH).map(ch => channel(ch, d[ch])));
   if (first && location.hash) { const t = document.getElementById(location.hash.slice(1)); if (t) t.scrollIntoView(); } first = false; }
 load();
+"""
+
+
+# --------------------------------------------------------------------------- VPN guide
+
+VPN_BODY = f"""
+<h1>{icon("shield")} VPN</h1>
+<p class="sub">Send all of the farmer's traffic through one paid VPN connection. If the VPN drops, farming pauses until it's back, so nothing leaks out around it.</p>
+<div class="note">A VPN hides your home address from the sites. It doesn't make farming safer for your accounts: Twitch and Kick see the login, whichever address it comes from. You don't need one to farm several accounts.</div>
+<section><h2>Is it on?</h2><div class="in"><p id="vpn-state">Checking...</p>
+<p><button id="vpn-check">Check the connection</button></p><p id="vpn-result" class="muted" role="status"></p></div></section>
+<section><h2>Set it up</h2><div class="in"><label class="f">Your VPN<select id="provider"></select></label><div id="steps"></div></div></section>
+<section><h2>Turn it off</h2><div class="in"><p>Run these on the server. The farmer restarts and goes back to your normal connection.</p><div id="off"></div></div></section>
+"""
+
+VPN_JS = r"""
+const $ = id => document.getElementById(id);
+function cmd(text){ const pre = el('pre', {text}), b = el('button', {class:'sm ghost', text:'Copy'});
+  b.onclick = async () => { try { await navigator.clipboard.writeText(text); b.textContent = 'Copied'; }
+    catch (e) { const r = document.createRange(); r.selectNodeContents(pre); const s = getSelection(); s.removeAllRanges(); s.addRange(r); b.textContent = 'Selected, press Ctrl+C'; }
+    setTimeout(() => { b.textContent = 'Copy'; }, 3000); };
+  return el('div', {class:'cmd'}, pre, b); }
+let V;
+function draw(){
+  const p = V.providers.find(x => x.id === $('provider').value);
+  $('steps').replaceChildren(
+    el('h3', {text:'1. Get your ' + p.name + ' details'}),
+    el('ol', {}, ...p.steps.map(text => el('li', {text}))), ext('btn sm ghost', p.url, 'Open ' + p.name) || '',
+    el('h3', {text:'2. Save them on the server'}),
+    el('p', {text:'Open a terminal on the server the farmer runs on (SWARM-01), then run:'}),
+    cmd('mkdir -p ~/drops-vpn && cd ~/drops-vpn\ncurl -fsSo compose.yml ' + location.origin + '/vpn/compose.yml\ninstall -m 600 /dev/null vpn.env\nnano vpn.env'),
+    el('p', {text:"Paste this into the editor and replace the PUT-...-HERE parts, keeping the quotes. Change the country if you like. Then press Ctrl+O, Enter, Ctrl+X to save and close."}),
+    cmd(p.env),
+    el('p', {class:'muted', text:"Type your details only into that file. Don't paste them into a chat."}),
+    el('h3', {text:'3. Start the VPN'}),
+    cmd('docker network create --driver overlay --attachable dropsfarmer_vpn\ndocker compose up -d\ndocker logs -f drops-vpn'),
+    el('p', {text:'Wait for a line that says "Public IP address is ...", then press Ctrl+C. AUTH_FAILED means the username or password in vpn.env is wrong.'}),
+    el('h3', {text:'4. Point the farmer at it'}),
+    cmd('docker service update --network-add dropsfarmer_vpn --env-add DROPSFARMER_PROXY=' + V.target + ' drops-farmer_farmer'),
+    el('p', {text:'The farmer restarts once. Your logins, games and claim history are kept.'}),
+    el('h3', {text:'5. Check it'}),
+    el('p', {text:'Reload this page and press "Check the connection" at the top.'}));
+}
+(async () => {
+  V = await get('/api/vpn');
+  show($('vpn-state'), !!V.proxy, V.proxy ? 'On. Traffic goes through ' + V.proxy + '.' : 'Off. The farmer uses your normal internet connection.');
+  if (!V.proxy) $('vpn-state').className = '';
+  $('vpn-check').hidden = !V.proxy;
+  $('provider').append(...V.providers.map(p => el('option', {value: p.id, text: p.name})));
+  $('provider').onchange = draw; draw();
+  $('off').append(cmd('docker service update --env-rm DROPSFARMER_PROXY --network-rm dropsfarmer_vpn drops-farmer_farmer\ndocker rm -f drops-vpn'));
+  $('vpn-check').onclick = async () => { const b = $('vpn-check'), r = $('vpn-result'); b.disabled = true; r.className = 'muted'; r.textContent = 'Checking...';
+    const j = await post('/api/vpn/check'); show(r, j.ok, j.message); b.disabled = false; };
+})();
 """

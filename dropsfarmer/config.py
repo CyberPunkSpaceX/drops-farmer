@@ -32,6 +32,8 @@ class PlatformConfig:
     # Route this account's traffic through a proxy, e.g. a VPN container's HTTP proxy
     # ("http://vpn-main:8888") or SOCKS5 ("socks5h://host:1080"). Empty = general.proxy.
     proxy: str = ""
+    # Set for accounts with their own game list: farm only these, whatever /games says.
+    own_games: list[str] = field(default_factory=list)
 
     def wants_game(self, game_name: str) -> bool:
         name = _norm(game_name)
@@ -136,7 +138,7 @@ def load_config(path: str | os.PathLike | None) -> Config:
         stall_minutes=float(general.get("stall_minutes", 45)),
         log_level=str(general.get("log_level", "INFO")).upper(),
         discord_webhook=str(general.get("discord_webhook", "")),
-        proxy=str(general.get("proxy", "")),
+        proxy=str(os.environ.get("DROPSFARMER_PROXY") or general.get("proxy", "")),
         status_port=int(os.environ.get("DROPSFARMER_STATUS_PORT") or general.get("status_port", 0)),
         twitch=twitch,
         kick=kick,

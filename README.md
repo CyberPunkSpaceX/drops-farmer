@@ -38,7 +38,7 @@ The Twitch approach is modelled on the open-source
 [KickAutoDrops](https://github.com/PBA4EVSKY/kickautodrops). Kick sits behind
 Cloudflare, so requests go out through `curl_cffi` dressed up as Chrome.
 
-One account per platform. Both platforms mine in parallel, since they don't share a
+Both platforms mine in parallel, since they don't share a
 watch limit.
 
 ## Setup
@@ -195,7 +195,8 @@ The status port serves a small dashboard. There's no login on it, so keep it on 
 | Free Games | Free-to-keep games and loot from Epic's feed and [GamerPower](https://www.gamerpower.com), checked hourly |
 | Steam | Matches your wishlist, or your whole library with a free Steam Web API key, against drop games |
 | Alerts | Discord webhook, phone/browser push through [ntfy](https://ntfy.sh), or email over SMTP |
-| Accounts & Login | Twitch code and Kick token logins |
+| Accounts & Login | Add or remove accounts, Twitch code and Kick token logins |
+| VPN | Setup guide per VPN provider, and a connection check |
 
 Alert settings, the Steam key, skips and history live in `data/` as JSON files next to the logins.
 Secrets are write-only: the pages can replace or forget them, never read them back. A
@@ -203,8 +204,16 @@ Secrets are write-only: the pages can replace or forget them, never read them ba
 
 ## Several accounts
 
-List them under the platform. Every account inherits the platform's settings and can
-override any of them:
+Add them on the **Accounts & Login** page: pick Twitch or Kick, give it a nickname, and optionally
+list the only games it should farm (empty = the Game Library picks). It starts right away, no restart,
+and logs in on its own card. **Remove account** stops it and deletes its saved login.
+
+One Twitch or Kick login delivers to one game account per game. So one login can cover one EVE
+account and one Rust account, and five EVE accounts need five logins. Link each game account
+while logged in as the matching Twitch or Kick login.
+
+Accounts added on the page live in `data/accounts.json`. They can also be listed in config.toml,
+where each inherits the platform's settings and can override them:
 
 ```toml
 [twitch]
@@ -216,49 +225,30 @@ name = "main"
 [[twitch.accounts]]
 name = "alt"
 priority = ["Marvel Rivals"]
-proxy = "http://vpn-main:8888"
 ```
 
-Each account farms on its own (own channel, own progress, own claims) and logs in on its own
-card on the `/login` page. From a terminal: `python -m dropsfarmer login twitch --account alt`.
 No `accounts` list means one account called `default`, which keeps its existing login.
 Only farm accounts that are yours. More accounts means more automated watching, so the
 ToS warning above applies to each of them.
 
-## VPN routing
+## VPN
 
-Any account can send its traffic through a proxy with `proxy = "..."` (HTTP, HTTPS or
-`socks5h://`). Proxy credentials in the URL are masked on the status page. The easy way to get
-a VPN-backed proxy is [gluetun](https://github.com/qdm12/gluetun): `deploy/drops-farmer-vpn.yml`
-runs it as a `vpn-main` service next to the farmer, with an HTTP proxy on port 8888.
+The **VPN** page (`/vpn`) has a step-by-step guide with copy buttons for NordVPN, Proton VPN,
+Surfshark, Mullvad, ExpressVPN, Private Internet Access, CyberGhost, Windscribe, IVPN, AirVPN,
+PureVPN, IPVanish, TorGuard and any WireGuard server of your own, plus a button that checks which
+address the farmer goes out through. Paid plans only: free tiers tend to log, sell or throttle.
 
-**Use a paid VPN plan.** Free VPN tiers tend to log, sell, or throttle traffic, and they are
-not supported here. Gluetun covers the popular paid providers, including Mullvad, ProtonVPN
-(paid plans), NordVPN, Surfshark, ExpressVPN, Private Internet Access, Windscribe Pro, IVPN,
-AirVPN, CyberGhost, PureVPN, IPVanish and TorGuard. It also takes any WireGuard or OpenVPN server
-of your own (`VPN_SERVICE_PROVIDER: custom`). See gluetun's provider wiki for each one's settings.
+One [gluetun](https://github.com/qdm12/gluetun) container holds the connection and the whole farmer
+goes through it. It runs as a plain compose container next to the swarm, because it needs the
+`/dev/net/tun` device, and shares an attachable overlay network with the farmer. If it drops, the
+farmer waits instead of falling back to your normal connection.
 
-Setup on the swarm:
+`DROPSFARMER_PROXY` (or `proxy` under `[general]`) is the setting that points the farmer at it. When you
+redeploy the stack, add `-c drops-farmer-vpn.yml` or the farmer goes back to the direct connection.
+Discord and ntfy alerts use the tunnel too, so an ntfy server on your own LAN needs
+`FIREWALL_OUTBOUND_SUBNETS` in `vpn.env`.
 
-1. Create the VPN credentials as swarm secrets (paste, Enter, Ctrl+D):
-   - WireGuard providers: `docker secret create dropsfarmer_vpn_main_wg_key -` (the private key)
-   - OpenVPN providers: `..._user` and `..._password` secrets (see the commented `vpn-alt` example)
-2. Edit `deploy/drops-farmer-vpn.yml`: provider, VPN type, country, WireGuard address.
-3. Write a `config.toml` with `proxy = "http://vpn-main:8888"` on the accounts that should use
-   it (see `deploy/config.accounts.example.toml`) and load it as a docker config:
-   `docker config create dropsfarmer_config_v1 config.toml`
-4. Deploy all three files:
-   ```bash
-   DF_CONFIG=dropsfarmer_config_v1 DF_NODE=CP-DOCKER-SWARM-01 docker stack deploy --with-registry-auth \
-     -c deploy/drops-farmer-stack.yml -c deploy/drops-farmer-config.yml \
-     -c deploy/drops-farmer-vpn.yml drops-farmer
-   ```
-
-Gluetun needs `NET_ADMIN` and the `/dev/net/tun` device. Recent Docker versions pass `cap_add`
-through to swarm services, but device mapping in swarm depends on your Docker version. If the
-`vpn-main` logs complain about TUN, run gluetun as a plain `docker run`/compose container on the
-farmer's node (with `--cap-add NET_ADMIN --device /dev/net/tun`) and point `proxy` at that host
-and port instead.
+A VPN is for privacy. It doesn't protect accounts from bans, since the sites see the login itself.
 
 ## When it breaks
 

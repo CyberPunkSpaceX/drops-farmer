@@ -103,6 +103,8 @@ class GameSettings:
 
     def apply(self, platform: str, cfg: PlatformConfig) -> PlatformConfig:
         """config.toml settings, with the page's picks on top when there are any."""
+        if cfg.own_games:   # this account has its own list
+            return replace(cfg, priority=list(cfg.own_games), priority_only=True, exclude=[])
         entry = self.data.get(platform)
         if not entry:
             return cfg
