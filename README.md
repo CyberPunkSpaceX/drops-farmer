@@ -164,10 +164,12 @@ DF_NODE=CP-DOCKER-SWARM-01 docker stack deploy --with-registry-auth \
 
 Then open **`http://<node>:8092/login`** (or the proxied URL) and log in:
 
+The page has a "How to log in" guide for each account, which opens by itself when a login is needed.
+
 - **Twitch**: the page shows a code. Open twitch.tv/activate, type it, done.
-- **Kick**: drag the **Send Kick login** button to your bookmarks bar once. Log in on kick.com,
-  then click that bookmark while you're on kick.com. It hands the `session_token` cookie to the
-  farmer. If Kick ever hides that cookie from bookmarks, paste it into the box on the same page.
+- **Kick**: log in on kick.com, copy the `session_token` cookie (F12 > Storage in Firefox,
+  Application in Chrome/Edge) and paste it into the box. There's also a **Send Kick login**
+  bookmark that does it in one click, in browsers where Kick lets bookmarks read that cookie.
 
 Logins are saved in the `/data` volume. When one expires, the status page says "needs login";
 repeat the step above. The login page accepts new logins from anyone who can reach it, so keep it

@@ -420,6 +420,7 @@ def test_login_page_kick_token_post():
 
     res = asyncio.run(go())
     assert res["page"][0] == 200 and "Send Kick login" in res["page"][1]
+    assert "How to log in to Twitch" in res["page"][1] and "How to log in to Kick" in res["page"][1]
     assert res["nocsrf"][0] == 403
     assert res["ok"][0] == 200 and "farmer_bob" in res["ok"][1] and got["token"] == "123|abc"
     assert res["bad"][0] == 400 and "rejected" in res["bad"][1]
