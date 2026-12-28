@@ -10,7 +10,7 @@ import threading
 from dataclasses import replace
 from typing import Any
 
-from .config import PlatformConfig, Store, _norm
+from .config import ORDERS, PlatformConfig, Store, _norm
 
 MODES = ("all", "only")   # all = every game, picks first; only = nothing but the picks
 MAX_GAMES = 200
@@ -96,6 +96,14 @@ class GameSettings:
         exclude = [g for g in _clean_list(raw.get("exclude", []))
                    if norm(g) not in {norm(p) for p in priority}]
         entry = {"mode": mode, "priority": priority, "exclude": exclude}
+        old = self.data.get(platform) or {}
+        for key in ("order", "take_turns"):   # callers that don't know these settings mustn't undo them
+            if key in raw or key in old:
+                entry[key] = raw.get(key, old.get(key))
+        if entry.get("order", "priority") not in ORDERS:
+            raise ValueError(f"order must be one of {ORDERS}")
+        if not isinstance(entry.get("take_turns", False), bool):
+            raise ValueError("take_turns must be true or false")
         with self._lock:
             self.data[platform] = entry
             self.store.save(self.STORE_KEY, self.data)
@@ -103,9 +111,11 @@ class GameSettings:
 
     def apply(self, platform: str, cfg: PlatformConfig) -> PlatformConfig:
         """config.toml settings, with the page's picks on top when there are any."""
+        entry = self.data.get(platform)
+        if entry:
+            cfg = replace(cfg, order=entry.get("order", cfg.order), take_turns=entry.get("take_turns", cfg.take_turns))
         if cfg.own_games:   # this account has its own list
             return replace(cfg, priority=list(cfg.own_games), priority_only=True, exclude=[])
-        entry = self.data.get(platform)
         if not entry:
             return cfg
         return replace(cfg, priority=list(entry.get("priority", [])),
@@ -135,3 +145,21 @@ class Skips:
             self.data[campaign_id] = {"name": str(name)[:MAX_NAME]}
             self.data = dict(list(self.data.items())[-self.KEEP:])   # oldest first out
         self.store.save(self.STORE_KEY, self.data)
+
+
+class Turns:
+    """Who is farming which game, for accounts that take turns. One account per game and platform."""
+
+    def __init__(self) -> None:
+        self.holders: dict[tuple[str, str], Any] = {}
+
+    def take(self, who: Any, platform: str, game: str) -> bool:
+        return self.holders.setdefault((platform, norm(game)), who) is who
+
+    def holder(self, platform: str, game: str) -> Any:
+        return self.holders.get((platform, norm(game)))
+
+    def release(self, who: Any, keep: str | None = None) -> None:
+        """Give up this account's games, except `keep`."""
+        for key in [k for k, h in self.holders.items() if h is who and (keep is None or k[1] != norm(keep))]:
+            del self.holders[key]

@@ -1037,3 +1037,68 @@ def test_vpn_check_and_guide(monkeypatch, tmp_path):
     f = tmp_path / "c.toml"
     f.write_text("")
     assert load_config(f).proxy == PROXY
+
+
+# ------------------------------------------------------------------ farming order + turns
+def test_soonest_order_puts_finishable_campaigns_first():
+    late, soon = mk_campaign("late", "Rust", 48), mk_campaign("soon", "EVE Online", 5)
+    partial = mk_campaign("partial", "Apex", 2)   # first drop fits (30m), the chained one doesn't
+    partial.drops.append(Drop(id="p2", name="Big", required_minutes=100, preconditions=[partial.drops[0].id]))
+    hopeless = mk_campaign("hopeless", "Apex", 0.25)
+    cs = [late, partial, hopeless, soon]
+    assert not partial.finishable() and soon.finishable()
+    picks = ["Rust", "EVE Online", "Apex"]
+    assert [c.id for c in rank_campaigns(cs, PlatformConfig(priority=picks))] == ["late", "soon", "partial"]
+    assert [c.id for c in rank_campaigns(cs, PlatformConfig(priority=picks, order="soonest"))] == ["soon", "late", "partial"]
+    with pytest.raises(ValueError):
+        PlatformConfig(order="random")
+
+
+def test_order_and_turns_are_saved_and_kept(tmp_path):
+    from dropsfarmer.games import GameSettings
+    g = GameSettings(Store(tmp_path))
+    g.update("twitch", {"mode": "only", "priority": ["Rust"], "order": "soonest", "take_turns": True})
+    g.update("twitch", {"mode": "only", "priority": ["Rust", "EVE Online"]})   # e.g. from the Steam page
+    cfg = GameSettings(Store(tmp_path)).apply("twitch", PlatformConfig(own_games=["EVE Online"]))
+    assert (cfg.order, cfg.take_turns, cfg.priority) == ("soonest", True, ["EVE Online"])
+    for bad in ({"order": "x"}, {"take_turns": "yes"}):
+        with pytest.raises(ValueError):
+            g.update("twitch", bad)
+
+
+def test_accounts_take_turns_per_game():
+    from dropsfarmer.games import Turns
+
+    async def go(on):
+        turns, log = Turns(), []
+
+        def mk(name, camps):
+            p = FakePlatform()
+            p.name, p.account = "twitch", name
+
+            async def fetch():
+                return camps
+            p.fetch_campaigns = fetch
+            f = Farmer(p, PlatformConfig(take_turns=on), Config(), turns=turns)
+
+            async def watch(campaign, channel):
+                log.append((name, campaign.game_name))
+            async def nap(seconds):
+                log.append((name, "nap"))
+            f.watch, f._nap = watch, nap
+            return f
+        rust = mk_campaign("r1", "Rust", 24)
+        a = mk("a", [rust])
+        b = mk("b", [mk_campaign("r2", "Rust", 24), mk_campaign("e", "EVE Online", 48)])
+        c = mk("c", [mk_campaign("r3", "Rust", 24)])
+        for f in (a, b, c, a):
+            await f._cycle()
+        rust.drops[0].claimed = True     # a is done with Rust...
+        for f in (a, c, b):              # ...so c, the next one to look, gets it
+            await f._cycle()
+        a._release(), c._release()       # c gets logged out: b mustn't wait for a ghost
+        await b._cycle()
+        return log
+    assert asyncio.run(go(True)) == [("a", "Rust"), ("b", "EVE Online"), ("c", "nap"), ("a", "Rust"), ("a", "nap"),
+                                     ("c", "Rust"), ("b", "EVE Online"), ("b", "Rust")]
+    assert asyncio.run(go(False))[:3] == [("a", "Rust"), ("b", "Rust"), ("c", "Rust")]

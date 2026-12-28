@@ -312,7 +312,7 @@ const root = document.getElementById('list'), msg = document.getElementById('msg
 const has = (arr, name) => arr.some(g => norm(g) === norm(name));
 function drop(arr, name){ const i = arr.findIndex(g => norm(g) === norm(name)); if (i >= 0) arr.splice(i, 1); }
 async function save(p, leaving){ clearTimeout(timers[p]); delete timers[p]; const s = state[p];
-  const j = await post('/api/games/' + p, {mode: s.mode, priority: s.priority, exclude: s.exclude}, leaving); show(msg, j.ok, j.message); }
+  const j = await post('/api/games/' + p, {mode: s.mode, priority: s.priority, exclude: s.exclude, order: s.order, take_turns: s.take_turns}, leaving); show(msg, j.ok, j.message); }
 // Wait for the clicking to stop: every save makes the farmer re-choose its campaign
 function dirty(p){ msg.className = 'warn'; msg.textContent = 'Saving...'; clearTimeout(timers[p]); timers[p] = setTimeout(() => save(p), 1200); draw(); }
 window.addEventListener('pagehide', () => { for (const p of Object.keys(timers)) save(p, true); });
@@ -344,6 +344,12 @@ function mine(){
     for (const [val, text] of [['only', 'Only farm my games'], ['all', 'Farm every game with drops, mine first']]) {
       const r = el('input', {type:'radio', name:'mode-' + p}); r.checked = s.mode === val; r.onchange = () => { s.mode = val; dirty(p); }; modes.append(el('label', {}, r, ' ' + text)); }
     body.append(modes);
+    const order = el('div', {class:'modes'});
+    for (const [val, text] of [['priority', 'Work down my list, top to bottom'], ['soonest', 'Expiring soonest first, if there is enough time left to finish it']]) {
+      const r = el('input', {type:'radio', name:'order-' + p}); r.checked = s.order === val; r.onchange = () => { s.order = val; dirty(p); }; order.append(el('label', {}, r, ' ' + text)); }
+    const t = el('input', {type:'checkbox'}); t.checked = s.take_turns; t.onchange = () => { s.take_turns = t.checked; dirty(p); };
+    body.append(el('h3', {text:'What comes first'}), order, el('h3', {text:'Several accounts'}), el('div', {class:'modes'}, el('label', {}, t, ' Take turns: one account finishes a game before the next one starts it')),
+      el('p', {class:'muted', text:'Taking turns is slower. Leave it off to farm on every account at once, so a later account does not run out of time.'}), el('h3', {text:'My games'}));
     const swap = (i, j) => { [s.priority[i], s.priority[j]] = [s.priority[j], s.priority[i]]; dirty(p); };
     s.priority.forEach((name, i) => { const g = data[p].games.find(x => norm(x.name) === norm(name)) || {name, live:false};
       const up = el('button', {class:'sm ghost', 'aria-label':'Move ' + name + ' up', onclick: () => swap(i, i-1)}, '↑'), down = el('button', {class:'sm ghost', 'aria-label':'Move ' + name + ' down', onclick: () => swap(i, i+1)}, '↓');
@@ -358,7 +364,7 @@ function mine(){
 function draw(){ if (!tab) { root.textContent = 'No platforms are running yet. Give it a few seconds, then reload.'; return; } LIB ? library() : mine(); }
 async function load(){
   data = await get('/api/games');
-  for (const [p, d] of Object.entries(data)) state[p] = {mode: d.settings.mode || 'all', priority: [...(d.settings.priority||[])], exclude: [...(d.settings.exclude||[])]};
+  for (const [p, d] of Object.entries(data)) state[p] = {mode: d.settings.mode || 'all', priority: [...(d.settings.priority||[])], exclude: [...(d.settings.exclude||[])], order: d.settings.order || 'priority', take_turns: !!d.settings.take_turns};
   tab = tab || Object.keys(data)[0]; draw();
 }
 if (LIB) { const q = document.getElementById('q'); q.oninput = () => { if (tab) draw(); };

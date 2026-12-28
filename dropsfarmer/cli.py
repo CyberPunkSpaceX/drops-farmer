@@ -15,7 +15,7 @@ from .accounts import AccountBook, Crew
 from .alerts import Alerts
 from .config import Config, PlatformConfig, Store, load_config
 from .extras import FreeGames, Steam
-from .games import GameSettings, Skips
+from .games import GameSettings, Skips, Turns
 from .engine import Farmer, Platform, claimable, rank_campaigns
 from .http import Http
 from .status import Status, serve
@@ -130,10 +130,11 @@ async def cmd_run(config: Config, which: str | None) -> int:
     for name in ("twitch", "kick"):
         pc = getattr(config, name)
         status.config_games[name] = {"mode": "only" if pc.priority_only else "all",
-                                     "priority": list(pc.priority), "exclude": list(pc.exclude)}
-    book = AccountBook(store, config)
+                                     "priority": list(pc.priority), "exclude": list(pc.exclude),
+                                     "order": pc.order, "take_turns": pc.take_turns}
+    book, turns = AccountBook(store, config), Turns()
     crew = Crew(status, book, lambda name, acct: make_platform(name, acct, config, store),
-                lambda p, cfg: Farmer(p, cfg, config, alerts, status, games, skips, store),
+                lambda p, cfg: Farmer(p, cfg, config, alerts, status, games, skips, store, turns),
                 _token_action, show=bool(config.status_port))
     added = {(name, e["name"]) for name in book.data for e in book.data[name]}
     farmers = [crew.make_farmer(p, _pcfg(config, p)) for p in platforms]
