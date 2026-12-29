@@ -464,7 +464,9 @@ def test_twitch_scouting_reads_the_inventory_and_opens_the_directory(tmp_path):
         found = await p.scout_minutes(camp["game"].get("displayName") or camp["game"]["name"])
         assert found and all(v > 0 for v in found.values())
         c = twitch.parse_campaign(camp, user_id="42")
-        c.channels = []
+        c.channels, c.raw = [], {"allow": {"channels": None}}
+        assert [x.login for x in await p.find_channels(c)] == ["bob"]   # open to any drops channel
+        c.raw = {}
         assert await p.find_channels(c) == []
         p.scouted(c.id)
         assert [x.login for x in await p.find_channels(c)] == ["bob"]

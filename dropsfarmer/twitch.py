@@ -399,7 +399,9 @@ class TwitchPlatform(Platform):
 
     async def find_channels(self, campaign: Campaign) -> list[Channel]:
         channels: list[Channel] = []
-        if self._discovery and not campaign.channels and campaign.id not in self._scouted:
+        allow = dig(campaign.raw, "allow", default={}) or {}
+        anywhere = "channels" in allow and allow["channels"] is None   # Twitch says: any drops channel
+        if self._discovery and not campaign.channels and not anywhere and campaign.id not in self._scouted:
             # we don't know which channels feed it (dashboard hidden, not seen on a live channel):
             # guessing means watching streams that don't count
             return []
