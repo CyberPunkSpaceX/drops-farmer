@@ -109,6 +109,35 @@ def test_twitch_probe_credits_the_campaign_twitch_is_counting(tmp_path):
     asyncio.run(p.http.close())
 
 
+def test_twitch_probe_reads_the_inventory_when_twitch_names_an_unknown_drop(tmp_path):
+    p = twitch.TwitchPlatform(PlatformConfig(), Config(data_dir=tmp_path), Store(tmp_path))
+    p.user_id = "42"
+    chosen = twitch.parse_campaign(twitch_campaign(minutes=0), user_id="42")
+    p._campaigns = [chosen]
+    minutes, asked = [15], []
+
+    async def fake_gql(op):
+        asked.append(op["operationName"])
+        if op["operationName"] == "Inventory":
+            return {"data": {"currentUser": {"inventory": {
+                "dropCampaignsInProgress": [twitch_campaign(minutes=minutes[0])]}}}}
+        return {"data": {"currentUser": {"dropCurrentSession": {
+            "dropID": "just-chatting", "currentMinutesWatched": 1030, "requiredMinutesWatched": 20}}}}
+    p.gql = fake_gql
+
+    async def go():
+        ch, drop = Channel(id="9", login="junin"), chosen.drops[0]
+        await p.probe_progress(ch, chosen)
+        assert drop.current_minutes == 15 and not drop.claimable
+        await p.probe_progress(ch, chosen)
+        assert asked.count("Inventory") == 1          # not every minute
+        minutes[0], p._last_inventory = 9999, 0.0
+        await p.probe_progress(ch, chosen)
+        assert drop.claimable and drop.claim_ref       # finished: claimed now, not at the next refresh
+        await p.http.close()
+    asyncio.run(go())
+
+
 def test_twitch_discovers_campaigns_when_dashboard_is_hidden(tmp_path):
     p = twitch.TwitchPlatform(PlatformConfig(), Config(data_dir=tmp_path), Store(tmp_path))
     p.user_id = "42"

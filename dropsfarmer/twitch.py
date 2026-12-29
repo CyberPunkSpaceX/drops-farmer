@@ -52,6 +52,7 @@ CLIENTS: dict[str, ClientProfile] = {
          "Chrome/156.0.8078.54 Mobile Safari/537.36"]),
 }
 DEFAULT_CLIENT = "smartbox"
+INVENTORY_PROBE_SECONDS = 300   # how often the inventory stands in for a useless CurrentDrop
 
 # Persisted GQL queries. Twitch rotates these hashes occasionally; override any of them
 # in config.toml under [twitch.gql_hashes] without touching code.
@@ -133,6 +134,7 @@ class TwitchPlatform(Platform):
         self._watching: Channel | None = None
         self._campaigns: list[Campaign] = []
         self._spade_url: str | None = None
+        self._last_inventory = 0.0
         self._last_spade = 0.0
         self._discovery = False          # True while Twitch hides the drops dashboard from us
         self._warned_discovery = False
@@ -525,23 +527,49 @@ class TwitchPlatform(Platform):
         resp = await self.gql(self.op("CurrentDrop", {"channelID": channel.id}))
         session = dig(resp, "data", "currentUser", "dropCurrentSession")
         pool = [campaign] + [c for c in self._campaigns if c.id != campaign.id]
-        if session:
-            drop_id = str(session.get("dropID"))
-            owner = next((c for c in pool if c.drop(drop_id) is not None), None)
-            if owner is not None:
-                drop = owner.drop(drop_id)
-                drop.current_minutes = float(session.get("currentMinutesWatched") or 0)
-                if session.get("requiredMinutesWatched"):
-                    drop.required_minutes = float(session["requiredMinutesWatched"])
-                if owner is not campaign:
-                    log.debug("Twitch is counting %s toward '%s', not '%s'.",
-                              channel.login, owner.name, campaign.name)
-                if not drop.claimed and not drop.claim_ref and drop.remaining_minutes <= 0 \
-                        and self.user_id:
-                    drop.claim_ref = make_claim_id(self.user_id, owner.id, drop.id)
-                    drop.claimable = True
+        drop_id = str((session or {}).get("dropID"))
+        owner = next((c for c in pool if c.drop(drop_id) is not None), None)
+        if owner is None:
+            # Twitch can name a drop we don't track (a "Just Chatting" one, say) while our drop
+            # quietly earns minutes. The inventory has the real numbers.
+            await self._minutes_from_inventory(pool)
+        else:
+            drop = owner.drop(drop_id)
+            drop.current_minutes = float(session.get("currentMinutesWatched") or 0)
+            if session.get("requiredMinutesWatched"):
+                drop.required_minutes = float(session["requiredMinutesWatched"])
+            if owner is not campaign:
+                log.debug("Twitch is counting %s toward '%s', not '%s'.",
+                          channel.login, owner.name, campaign.name)
+            if not drop.claimed and not drop.claim_ref and drop.remaining_minutes <= 0 \
+                    and self.user_id:
+                drop.claim_ref = make_claim_id(self.user_id, owner.id, drop.id)
+                drop.claimable = True
         # progress anywhere counts: Twitch picks which eligible campaign a channel feeds
         return sum(c.minutes_total for c in pool)
+
+    async def _minutes_from_inventory(self, pool: list[Campaign]) -> None:
+        loop = asyncio.get_running_loop()
+        if self._last_inventory and loop.time() - self._last_inventory < INVENTORY_PROBE_SECONDS:
+            return
+        self._last_inventory = loop.time()
+        inv = await self.gql(self.op("Inventory"))
+        listed = dig(inv, "data", "currentUser", "inventory", "dropCampaignsInProgress", default=[]) or []
+        by_id = {c.id: c for c in pool}
+        for data in listed:
+            owner = by_id.get(str(data.get("id")))
+            for d in (data.get("timeBasedDrops") or []) if owner else []:
+                drop, me = owner.drop(str(d.get("id"))), d.get("self") or {}
+                if drop is None or drop.claimed:
+                    continue
+                if me.get("isClaimed"):
+                    drop.claimed, drop.claimable = True, False
+                    continue
+                drop.current_minutes = max(drop.current_minutes, float(me.get("currentMinutesWatched") or 0))
+                if not drop.claim_ref and drop.required_minutes > 0 and drop.remaining_minutes <= 0 \
+                        and self.user_id:
+                    drop.claim_ref = me.get("dropInstanceID") or make_claim_id(self.user_id, owner.id, drop.id)
+                    drop.claimable = True
 
     async def close(self) -> None:
         await self.stop_watching()
