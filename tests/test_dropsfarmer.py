@@ -965,7 +965,9 @@ def test_accounts_join_and_leave_while_farming(tmp_path):
         crew.enlist(main)
         crew.start(main)
         runner = asyncio.ensure_future(crew.run())
-        assert await crew.add("twitch", " EVE-2 ", ["EVE Online", "eve online"]) == "eve-2"
+        assert await crew.add("twitch", " EVE 2! ", ["EVE Online", "eve online"]) == "eve-2"
+        assert await crew.add("twitch", "", []) == "account-2"
+        assert await crew.add("twitch", "", []) == "account-3"
         await asyncio.sleep(0.05)
         alt = crew.farmers["twitch:eve-2"]
         assert st.platforms["twitch:eve-2"]["account"] == "tester" and st.platforms["twitch:eve-2"]["added"]
@@ -973,7 +975,7 @@ def test_accounts_join_and_leave_while_farming(tmp_path):
         assert "EVE Online" in st.tracked() and main.pcfg().priority == []
         await crew.set_games("twitch", "eve-2", [])
         assert alt.pcfg().priority_only is False
-        for bad in (("twitch", "eve-2"), ("twitch", "default"), ("twitch", "../x"), ("youtube", "a")):
+        for bad in (("twitch", "eve-2"), ("twitch", "default"), ("youtube", "a")):
             with pytest.raises(ValueError):
                 await crew.add(*bad, [])
         with pytest.raises(ValueError):

@@ -91,7 +91,7 @@ def build_api(status: Any, alerts: Alerts, free: FreeGames, steam: Steam,
     if crew is not None:
         async def add_account(data: dict) -> dict:
             name = await crew.add(str(data.get("platform", "")), data.get("name", ""), data.get("games") or [])
-            return _ok(f"Added {name}. Log it in below.")
+            return _ok(f"Added {name}. Now log it in on its new card above.") | {"name": name}
 
         async def remove_account(data: dict) -> dict:
             await crew.remove(str(data.get("platform", "")), str(data.get("name", "")))
