@@ -158,6 +158,17 @@ class Crew:
             f.p.logout()   # type: ignore[attr-defined]
         self.status.platforms.pop(key, None)
 
+    async def disconnect(self, platform: str, name: str) -> bool:
+        """Log an account out but keep it on the list. False = still finishing up."""
+        f = self.farmers.get(platform if name == "default" else f"{platform}:{name}")
+        if f is None or not self.status.p(f.p.key).get("account"):
+            raise ValueError("That account isn't logged in.")
+        try:
+            await asyncio.wait_for(f.disconnect().wait(), 40)   # a heartbeat takes about 20 seconds
+        except asyncio.TimeoutError:
+            return False
+        return True
+
     async def set_games(self, platform: str, name: str, games: Any) -> None:
         saved = self.book.set_games(platform, name, games)
         key = f"{platform}:{name}"

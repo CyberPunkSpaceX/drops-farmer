@@ -189,6 +189,13 @@ function card(key, p){
             el('li', {text: 'On kick.com, logged in as this account, click the bookmark. A new tab opens here and logs the farmer in.'})),
           el('p', {class: 'muted', text: 'Some browsers hide the cookie from bookmarks. If so, this page tells you and you use the steps above.'}))));
   }
+  const off = el('button', {class:'sm ghost', text:'Disconnect'}); let armed;
+  off.onclick = async () => {
+    if (!armed) { armed = setTimeout(() => { armed = 0; off.textContent = 'Disconnect'; }, 5000); off.textContent = 'Really disconnect it?'; return; }
+    clearTimeout(armed); off.disabled = true; off.textContent = 'Disconnecting, up to 30 seconds...';
+    const j = await post('/api/accounts/disconnect', {platform: p.platform, name: acct}); toast(j.ok, j.message);
+    armed = 0; off.disabled = false; off.textContent = 'Disconnect'; refresh(); };
+  sec.children[0].after(el('div', {id: 'off-' + key, hidden: ''}, off, el('span', {class:'muted', text:'  Stops farming and deletes the saved login here. You can then log in as someone else.'})));
   if (p.added) sec.append(manage(p.platform, acct, p.games || []));
   return el('section', {}, el('h2', {}, plat(p.platform), ' ' + label), sec);
 }
@@ -203,11 +210,12 @@ async function refresh(){
     const st = document.getElementById('state-' + key);
     const who = p.platform + ':' + (p.account || '').toLowerCase(), twin = p.account && seen[who];
     if (p.account) seen[who] = seen[who] || p.account_name || 'default';
-    if (twin) show(st, false, 'Logged in as ' + p.account + ', the same account as "' + twin + '". You were probably still logged in to that one in your browser. Remove this entry, log out of ' + (TITLES[p.platform]) + ' in the browser, and add it again.');
+    if (twin) show(st, false, 'Logged in as ' + p.account + ', the same account as "' + twin + '". You were probably still logged in to that one in your browser. Disconnect it, log out of ' + (TITLES[p.platform]) + ' in the browser, and log in here again.');
     else if (p.account) show(st, true, 'Logged in as ' + p.account + ' (' + p.state + ')');
     else show(st, false, p.state + (p.error ? ': ' + p.error : ''));
     // Open the guide when a login is needed and fold it away once logged in, but only when that changes,
     // so it never fights someone who opened or closed it by hand.
+    document.getElementById('off-' + key).hidden = !p.account;
     const need = !p.account && (!!p.login || /^needs login/.test(p.state || ''));
     const guide = document.getElementById('guide-' + key);
     if (need && !needed[key]) guide.open = true; else if (p.account && needed[key]) guide.open = false;

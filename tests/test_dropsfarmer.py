@@ -1102,3 +1102,64 @@ def test_accounts_take_turns_per_game():
     assert asyncio.run(go(True)) == [("a", "Rust"), ("b", "EVE Online"), ("c", "nap"), ("a", "Rust"), ("a", "nap"),
                                      ("c", "Rust"), ("b", "EVE Online"), ("b", "Rust")]
     assert asyncio.run(go(False))[:3] == [("a", "Rust"), ("b", "Rust"), ("c", "Rust")]
+
+
+def test_disconnect_deletes_the_login_and_waits_for_a_new_one(tmp_path):
+    from dropsfarmer.engine import LoginRequired
+
+    async def go():
+        crew, st = _crew(tmp_path)
+        cfg = crew.book.config.kick
+        p = crew.make_platform("kick", cfg)
+        alerts, state = [], {"in": True}
+
+        async def login(interactive=True):
+            if not state["in"]:
+                raise LoginRequired("log in please")
+            return "erebus"
+
+        async def forget():
+            state["in"] = False
+        p.login, p.forget = login, forget
+        f = crew.make_farmer(p, cfg)
+        f._alert = lambda *a, **k: alerts.append(a)
+        crew.enlist(f)
+        crew.start(f)
+        runner = asyncio.ensure_future(crew.run())
+        await asyncio.sleep(0.1)
+        assert st.platforms["kick"]["account"] == "erebus"
+        assert await crew.disconnect("kick", "default")
+        await asyncio.sleep(0.05)
+        now_ = st.platforms["kick"]
+        assert (now_["account"], now_["state"], now_["watching"], now_["inventory"]) == ("", "needs login", None, [])
+        assert p.watching is None and alerts == []     # no "you've been logged out!" alert for your own click
+        with pytest.raises(ValueError):
+            await crew.disconnect("kick", "default")
+        state["in"] = True
+        f.wake.set()
+        await asyncio.sleep(0.05)
+        assert st.platforms["kick"]["account"] == "erebus"
+        crew.stop()
+        await asyncio.wait_for(runner, 5)
+    asyncio.run(go())
+
+
+def test_forget_clears_saved_logins(tmp_path):
+    store, calls = Store(tmp_path), []
+    store.save("twitch", {"access_token": "tok", "user_id": "1", "login": "bob"})
+    store.save("kick", {"session_token": "k" * 30, "username": "bob"})
+    t = twitch.TwitchPlatform(PlatformConfig(), Config(data_dir=tmp_path), store)
+    k = kick.KickPlatform(PlatformConfig(), Config(data_dir=tmp_path), store)
+
+    async def request(method, url, **kw):
+        calls.append((url, kw["data"]["token"]))
+        raise OSError("offline")     # the login must be gone here even if Twitch can't be told
+    t.http.request = request
+
+    async def go():
+        await t.forget()
+        await k.forget()
+    asyncio.run(go())
+    assert calls == [("https://id.twitch.tv/oauth2/revoke", "tok")]
+    assert (t.access_token, t.login_name, k.token, k.username) == ("", "", "", "")
+    assert store.load("twitch") == {} and store.load("kick") == {}

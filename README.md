@@ -218,6 +218,7 @@ Secrets are write-only: the pages can replace or forget them, never read them ba
 Add them on the **Accounts & Login** page: pick Twitch or Kick, give it a nickname, and optionally
 list the only games it should farm (empty = the Game Library picks). It starts right away, no restart,
 and logs in on its own card. **Remove account** stops it and deletes its saved login.
+**Disconnect**, on any connected account, deletes the login but keeps the account, so you can log in as someone else.
 
 One Twitch or Kick login delivers to one game account per game. So one login can cover one EVE
 account and one Rust account, and five EVE accounts need five logins. Link each game account
