@@ -7,7 +7,7 @@ import pytest
 
 from dropsfarmer import kick, twitch
 from dropsfarmer.config import Config, PlatformConfig, Store, load_config
-from dropsfarmer.engine import Campaign, Channel, Drop, Farmer, Platform, rank_campaigns
+from dropsfarmer.engine import Campaign, Channel, Drop, Farmer, Platform, inventory_rows, rank_campaigns
 from dropsfarmer.util import deep_merge, now, parse_time
 
 
@@ -107,6 +107,45 @@ def test_twitch_probe_credits_the_campaign_twitch_is_counting(tmp_path):
     od = other.drop("xd1")
     assert od.current_minutes == 60 and od.claimable and od.claim_ref == "42#camp2#xd1"
     asyncio.run(p.http.close())
+
+
+def test_twitch_probe_reads_the_inventory_when_twitch_names_an_unknown_drop(tmp_path):
+    p = twitch.TwitchPlatform(PlatformConfig(), Config(data_dir=tmp_path), Store(tmp_path))
+    p.user_id = "42"
+    chosen = twitch.parse_campaign(twitch_campaign(minutes=0), user_id="42")
+    p._campaigns = [chosen]
+    minutes, asked = [15], []
+
+    async def fake_gql(op):
+        asked.append(op["operationName"])
+        if op["operationName"] == "Inventory":
+            return {"data": {"currentUser": {"inventory": {
+                "dropCampaignsInProgress": [twitch_campaign(minutes=minutes[0])]}}}}
+        return {"data": {"currentUser": {"dropCurrentSession": {
+            "dropID": "just-chatting", "currentMinutesWatched": 1030, "requiredMinutesWatched": 20}}}}
+    p.gql = fake_gql
+
+    async def go():
+        ch, drop = Channel(id="9", login="junin"), chosen.drops[0]
+        await p.probe_progress(ch, chosen)
+        assert drop.current_minutes == 15 and not drop.claimable
+        await p.probe_progress(ch, chosen)
+        assert asked.count("Inventory") == 1          # not every minute
+        minutes[0], p._last_inventory = 9999, 0.0
+        await p.probe_progress(ch, chosen)
+        assert drop.claimable and drop.claim_ref       # finished: claimed now, not at the next refresh
+        await p.http.close()
+    asyncio.run(go())
+
+
+def test_sub_only_drops_say_so(tmp_path):
+    data = twitch_campaign(minutes=0)
+    data["timeBasedDrops"] = data["timeBasedDrops"][:1]
+    data["timeBasedDrops"][0].update(requiredMinutesWatched=0, requiredSubs=1)
+    camp = twitch.parse_campaign(data, user_id="42")
+    cfg = PlatformConfig()
+    assert rank_campaigns([camp], cfg) == []
+    assert "sub" in inventory_rows([camp], [], cfg)[0]["skip_reason"]
 
 
 def test_twitch_discovers_campaigns_when_dashboard_is_hidden(tmp_path):
@@ -347,6 +386,92 @@ def test_farmer_switches_channel_and_claims(monkeypatch):
     assert fp.watched_log[0] == "alpha"
     assert "beta" in fp.watched_log, fp.watched_log
     assert fp.claims == ["campd"]
+
+
+class HidingPlatform(FakePlatform):
+    """Has a Rust round it only admits to once a minute of it was watched."""
+    def __init__(self, hidden=True):
+        super().__init__()
+        self.hidden, self.found = hidden, set()
+
+    async def fetch_campaigns(self):
+        return [self.camp] if self.found else []
+
+    async def scout_channels(self, game):
+        return self.channels if game == "Rust" else []
+
+    async def scout_minutes(self, game):
+        return {"camp": self.beats * 1.0} if self.hidden and self.beats else {}
+
+    def scouted(self, campaign_id):
+        self.found.add(campaign_id)
+
+    async def heartbeat(self, channel):
+        self.beats += 1
+        if self.found:
+            d = self.camp.drops[0]
+            d.current_minutes = min(d.required_minutes, d.current_minutes + 0.25)
+            d.claimable = d.current_minutes >= d.required_minutes
+        return True
+
+
+@pytest.mark.parametrize("hidden", [True, False])
+def test_idle_farmer_scouts_for_hidden_campaigns(monkeypatch, hidden):
+    import types
+    import dropsfarmer.engine as engine
+    monkeypatch.setattr(engine, "jitter", lambda s, spread=0.15: s)
+    clock = {"v": 0.0}
+
+    def monotonic():
+        clock["v"] += 30
+        return clock["v"]
+    monkeypatch.setattr(engine, "time", types.SimpleNamespace(monotonic=monotonic))
+    monkeypatch.setattr(engine, "SCOUT_AGAIN_HOURS", 1e6)
+    fp = HidingPlatform(hidden)
+    m = Farmer(fp, PlatformConfig(priority=["Apex", "Rust"], priority_only=True),
+               Config(data_dir=Path("/nonexistent-dropsfarmer"), refresh_minutes=0.001, idle_minutes=0.001))
+
+    async def go():
+        task = asyncio.create_task(m.run())
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            if fp.claims:
+                break
+        m.stop.set()
+        await asyncio.wait_for(task, 5)
+    asyncio.run(go())
+    assert fp.watched_log == ["alpha"]                 # one trial, and no hopping once it's found
+    assert fp.claims == (["campd"] if hidden else [])
+
+
+def test_twitch_scouting_reads_the_inventory_and_opens_the_directory(tmp_path):
+    p = twitch.TwitchPlatform(PlatformConfig(), Config(data_dir=tmp_path), Store(tmp_path))
+    p.user_id = "42"
+    camp = twitch_campaign(minutes=3)
+
+    async def fake_gql(op):
+        if op["operationName"] == "Inventory":
+            return {"data": {"currentUser": {"inventory": {"dropCampaignsInProgress": [camp]}}}}
+        return {"data": {"game": {"streams": {"edges": [{"node": {
+            "id": "s", "viewersCount": 5, "game": {"id": "263490", "name": "Rust"},
+            "broadcaster": {"id": "7", "login": "bob"}}}]}}}}
+    p.gql = fake_gql
+
+    async def go():
+        assert await p.scout_channels("Rust") == []            # dashboard works: nothing is hidden
+        p._discovery = True
+        assert [c.login for c in await p.scout_channels("Rust")] == ["bob"]
+        found = await p.scout_minutes(camp["game"].get("displayName") or camp["game"]["name"])
+        assert found and all(v > 0 for v in found.values())
+        c = twitch.parse_campaign(camp, user_id="42")
+        c.channels, c.raw = [], {"allow": {"channels": None}}
+        assert [x.login for x in await p.find_channels(c)] == ["bob"]   # open to any drops channel
+        c.raw = {}
+        assert await p.find_channels(c) == []
+        p.scouted(c.id)
+        assert [x.login for x in await p.find_channels(c)] == ["bob"]
+        await p.http.close()
+    asyncio.run(go())
 
 
 def test_load_example_config():

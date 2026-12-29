@@ -19,6 +19,12 @@ from .util import FAR_FUTURE, FAR_PAST, fmt_minutes, jitter, now, sleep_or_stop
 
 # --------------------------------------------------------------------------- models
 
+# A trial watch for campaigns the platform hides from us
+SCOUT_MINUTES = 8.0
+SCOUT_CHECK_MINUTES = 2.0
+SCOUT_AGAIN_HOURS = 3.0
+
+
 @dataclass
 class Drop:
     id: str
@@ -32,6 +38,7 @@ class Drop:
     ends_at: datetime = FAR_FUTURE
     preconditions: list[str] = field(default_factory=list)
     image: str = ""                  # picture of the loot, for the web pages
+    needs_sub: bool = False          # bought with a sub, so watching can't earn it
 
     @property
     def remaining_minutes(self) -> float:
@@ -189,6 +196,17 @@ class Platform(abc.ABC):
         """Return the minutes accumulated for this campaign (or current drop); None if unknown."""
         return None
 
+    async def scout_channels(self, game: str) -> list[Channel]:
+        """Channels worth a short trial, for platforms that can hide a game's campaigns from us."""
+        return []
+
+    async def scout_minutes(self, game: str) -> dict[str, float]:
+        """Minutes earned per unfinished campaign of this game, straight from the platform."""
+        return {}
+
+    def scouted(self, campaign_id: str) -> None:
+        """A trial on this game's channels earned minutes for this campaign."""
+
     async def forget(self) -> None:
         """Drop this account's login, in memory and on disk."""
 
@@ -261,6 +279,9 @@ def inventory_rows(campaigns: list[Campaign], ranked: list[Campaign], cfg: Platf
             why = "game not picked"
         elif not c.linked and not cfg.include_unlinked:
             why = "account not linked"
+        elif any(d.needs_sub and not d.claimed for d in c.drops) and \
+                all(d.claimed or d.needs_sub for d in c.drops):
+            why = "needs a paid or gifted sub, watching can't earn it"
         else:
             why = "nothing left to earn"
         rows.append({
@@ -300,6 +321,7 @@ class Farmer:
         self.campaigns: list[Campaign] = []
         self.bad_channels: dict[str, float] = {}   # login -> monotonic time it's banned until
         self.current: Channel | None = None
+        self._scout_after: dict[str, float] = {}   # game -> when it may be scouted again
         self._warned_unlinked: set[str] = set()
         self._disconnecting = False
         self.disconnected = asyncio.Event()   # set once a requested disconnect is done
@@ -561,6 +583,8 @@ class Farmer:
         if not ranked or turns is None:
             self._release()
         if not ranked:
+            if await self._scout(cfg, turns):
+                return
             await self.p.stop_watching()
             self.current = None
             if cfg.priority_only and not cfg.priority:
@@ -569,9 +593,10 @@ class Farmer:
                 self.log.info("No games picked, so no farming. Pick some on the /games page.")
                 await self._nap(self.config.idle_minutes * 60)
                 return
-            self._st(state="idle: nothing to mine", watching=None, error="")
-            self.log.info("Nothing to mine right now. Napping %s like a cat on a server rack.",
-                          fmt_minutes(self.config.idle_minutes))
+            only = f" (this account only farms {', '.join(cfg.own_games)})" if cfg.own_games else ""
+            self._st(state="idle: nothing to mine" + only, watching=None, error="")
+            self.log.info("Nothing to mine right now%s. Napping %s like a cat on a server rack.",
+                          only, fmt_minutes(self.config.idle_minutes))
             await self._nap(self.config.idle_minutes * 60)
             return
         blocked: dict[str, str] = {}   # game -> the account whose turn it is
@@ -587,6 +612,8 @@ class Farmer:
             self._release(keep=game)
             await self.watch(campaign, channel)
             return
+        if await self._scout(cfg, turns):
+            return
         await self.p.stop_watching()
         self.current = None
         self._release()
@@ -601,6 +628,71 @@ class Farmer:
         self.log.info("Campaigns exist (%s) but every eligible streamer is offline. Checking "
                       "again in %s.", names, fmt_minutes(self.config.idle_minutes))
         await self._nap(self.config.idle_minutes * 60)
+
+    async def _scout(self, cfg: PlatformConfig, turns: Any) -> bool:
+        """With nothing else to do, watch a picked game for a few minutes to see whether it earns
+        minutes for a campaign the platform isn't showing us. True = look at the campaigns again."""
+        for game in cfg.priority:
+            key = game.casefold()
+            if not cfg.wants_game(game) or time.monotonic() < self._scout_after.get(key, 0.0):
+                continue
+            if turns is not None and not turns.take(self, self.p.name, game):
+                continue
+            blacklist = {b.casefold() for b in self.cfg.channel_blacklist}
+            try:
+                channels = [c for c in await self.p.scout_channels(game)
+                            if c.login.casefold() not in blacklist and not self._is_bad(c.login)]
+                if not channels:
+                    continue
+                before = await self.p.scout_minutes(game)
+            except Exception as exc:
+                self.log.debug("Couldn't scout %s: %s", game, exc)
+                continue
+            self._scout_after[key] = time.monotonic() + SCOUT_AGAIN_HOURS * 3600
+            if await self._trial(game, channels[0], before):
+                return True
+            if self.stop.is_set() or self.reselect.is_set():
+                return True
+        return False
+
+    async def _trial(self, game: str, channel: Channel, before: dict[str, float]) -> bool:
+        self.log.info("Nothing visible to farm, so checking whether %s on %s earns a hidden drop (up to %s).",
+                      game, channel.name, fmt_minutes(SCOUT_MINUTES))
+        self._st(state=f"checking {game} for hidden drops", watching=None, error="")
+        await self.p.stop_watching()
+        await self.p.start_watching(channel)
+        self.current = channel
+        started = checked = time.monotonic()
+        failures = 0
+        while time.monotonic() - started < SCOUT_MINUTES * 60 and failures < 3:
+            try:
+                ok = await self.p.heartbeat(channel)
+            except Exception as exc:
+                self.log.debug("Heartbeat error on %s: %s", channel.login, exc)
+                ok = False
+            failures = 0 if ok else failures + 1
+            if await sleep_or_stop(jitter(self.p.heartbeat_seconds, 0.1), self.stop) or self.reselect.is_set():
+                break
+            if time.monotonic() - checked < SCOUT_CHECK_MINUTES * 60:
+                continue
+            checked = time.monotonic()
+            try:
+                found = await self.p.scout_minutes(game)
+            except Exception as exc:
+                self.log.debug("Couldn't read the minutes for %s: %s", game, exc)
+                continue
+            hits = [cid for cid, minutes in found.items() if minutes > before.get(cid, 0.0)]
+            if hits:
+                self.log.info("Found a hidden %s campaign on %s. Farming it.", game, channel.name)
+                for cid in hits:
+                    self.p.scouted(cid)
+                return True   # stay on this channel; the next round picks the campaign up
+        await self.p.stop_watching()
+        self.current = None
+        if not self.stop.is_set() and not self.reselect.is_set():
+            self.log.info("No hidden %s drops on %s. Trying again in %s.", game, channel.name,
+                          fmt_minutes(SCOUT_AGAIN_HOURS * 60))
+        return False
 
     async def _pick_channel(self, campaign: Campaign) -> Channel | None:
         blacklist = {b.casefold() for b in self.cfg.channel_blacklist}

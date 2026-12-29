@@ -52,6 +52,7 @@ CLIENTS: dict[str, ClientProfile] = {
          "Chrome/156.0.8078.54 Mobile Safari/537.36"]),
 }
 DEFAULT_CLIENT = "smartbox"
+INVENTORY_PROBE_SECONDS = 300   # how often the inventory stands in for a useless CurrentDrop
 
 # Persisted GQL queries. Twitch rotates these hashes occasionally; override any of them
 # in config.toml under [twitch.gql_hashes] without touching code.
@@ -133,6 +134,8 @@ class TwitchPlatform(Platform):
         self._watching: Channel | None = None
         self._campaigns: list[Campaign] = []
         self._spade_url: str | None = None
+        self._last_inventory = 0.0
+        self._scouted: set[str] = set()  # hidden campaigns proven to count on any drops channel
         self._last_spade = 0.0
         self._discovery = False          # True while Twitch hides the drops dashboard from us
         self._warned_discovery = False
@@ -396,7 +399,9 @@ class TwitchPlatform(Platform):
 
     async def find_channels(self, campaign: Campaign) -> list[Channel]:
         channels: list[Channel] = []
-        if self._discovery and not campaign.channels:
+        allow = dig(campaign.raw, "allow", default={}) or {}
+        anywhere = "channels" in allow and allow["channels"] is None   # Twitch says: any drops channel
+        if self._discovery and not campaign.channels and not anywhere and campaign.id not in self._scouted:
             # we don't know which channels feed it (dashboard hidden, not seen on a live channel):
             # guessing means watching streams that don't count
             return []
@@ -407,20 +412,46 @@ class TwitchPlatform(Platform):
                 if ch and ch.game_id == campaign.game_id:
                     channels.append(ch)
         else:
-            slug = campaign.game_slug or slugify(campaign.game_name)
-            resp = await self.gql(self.op("GameDirectory", {"slug": slug, "limit": 30}))
-            for edge in dig(resp, "data", "game", "streams", "edges", default=[]) or []:
-                node = edge.get("node") or {}
-                b = node.get("broadcaster")
-                if not b:
-                    continue
-                channels.append(Channel(
-                    id=str(b["id"]), login=b["login"], display_name=b.get("displayName", ""),
-                    game_id=str(dig(node, "game", "id", default=campaign.game_id)),
-                    game_name=dig(node, "game", "name", default=campaign.game_name),
-                    viewers=int(node.get("viewersCount") or 0), stream_id=str(node.get("id", ""))))
+            channels = await self._directory(campaign.game_slug or slugify(campaign.game_name),
+                                             campaign.game_id, campaign.game_name)
         channels.sort(key=lambda c: c.viewers, reverse=True)
         return shuffle_top(channels)
+
+    async def _directory(self, slug: str, game_id: str = "", game_name: str = "") -> list[Channel]:
+        """Live channels of a game that have drops switched on."""
+        channels = []
+        resp = await self.gql(self.op("GameDirectory", {"slug": slug, "limit": 30}))
+        for edge in dig(resp, "data", "game", "streams", "edges", default=[]) or []:
+            node = edge.get("node") or {}
+            b = node.get("broadcaster")
+            if not b:
+                continue
+            channels.append(Channel(
+                id=str(b["id"]), login=b["login"], display_name=b.get("displayName", ""),
+                game_id=str(dig(node, "game", "id", default=game_id)),
+                game_name=dig(node, "game", "name", default=game_name),
+                viewers=int(node.get("viewersCount") or 0), stream_id=str(node.get("id", ""))))
+        return channels
+
+    # Twitch shows a TV login at most one campaign per channel, so a sub-only one can hide a round
+    # you earn by watching. Hidden rounds do turn up in the inventory once a minute has counted.
+    async def scout_channels(self, game: str) -> list[Channel]:
+        if not self._discovery:
+            return []
+        channels = await self._directory(slugify(game), game_name=game)
+        return sorted(channels, key=lambda c: c.viewers, reverse=True)
+
+    async def scout_minutes(self, game: str) -> dict[str, float]:
+        inv = await self.gql(self.op("Inventory"))
+        out = {}
+        for data in dig(inv, "data", "currentUser", "inventory", "dropCampaignsInProgress", default=[]) or []:
+            camp = parse_campaign(data, user_id=self.user_id)
+            if camp.game_name.casefold() == game.casefold() and any(not d.claimed for d in camp.drops):
+                out[camp.id] = camp.minutes_total
+        return out
+
+    def scouted(self, campaign_id: str) -> None:
+        self._scouted.add(campaign_id)
 
     async def check_channel(self, channel: Channel, campaign: Campaign) -> bool:
         infos = await self._stream_info([channel.login])
@@ -525,23 +556,49 @@ class TwitchPlatform(Platform):
         resp = await self.gql(self.op("CurrentDrop", {"channelID": channel.id}))
         session = dig(resp, "data", "currentUser", "dropCurrentSession")
         pool = [campaign] + [c for c in self._campaigns if c.id != campaign.id]
-        if session:
-            drop_id = str(session.get("dropID"))
-            owner = next((c for c in pool if c.drop(drop_id) is not None), None)
-            if owner is not None:
-                drop = owner.drop(drop_id)
-                drop.current_minutes = float(session.get("currentMinutesWatched") or 0)
-                if session.get("requiredMinutesWatched"):
-                    drop.required_minutes = float(session["requiredMinutesWatched"])
-                if owner is not campaign:
-                    log.debug("Twitch is counting %s toward '%s', not '%s'.",
-                              channel.login, owner.name, campaign.name)
-                if not drop.claimed and not drop.claim_ref and drop.remaining_minutes <= 0 \
-                        and self.user_id:
-                    drop.claim_ref = make_claim_id(self.user_id, owner.id, drop.id)
-                    drop.claimable = True
+        drop_id = str((session or {}).get("dropID"))
+        owner = next((c for c in pool if c.drop(drop_id) is not None), None)
+        if owner is None:
+            # Twitch can name a drop we don't track (a "Just Chatting" one, say) while our drop
+            # quietly earns minutes. The inventory has the real numbers.
+            await self._minutes_from_inventory(pool)
+        else:
+            drop = owner.drop(drop_id)
+            drop.current_minutes = float(session.get("currentMinutesWatched") or 0)
+            if session.get("requiredMinutesWatched"):
+                drop.required_minutes = float(session["requiredMinutesWatched"])
+            if owner is not campaign:
+                log.debug("Twitch is counting %s toward '%s', not '%s'.",
+                          channel.login, owner.name, campaign.name)
+            if not drop.claimed and not drop.claim_ref and drop.remaining_minutes <= 0 \
+                    and self.user_id:
+                drop.claim_ref = make_claim_id(self.user_id, owner.id, drop.id)
+                drop.claimable = True
         # progress anywhere counts: Twitch picks which eligible campaign a channel feeds
         return sum(c.minutes_total for c in pool)
+
+    async def _minutes_from_inventory(self, pool: list[Campaign]) -> None:
+        loop = asyncio.get_running_loop()
+        if self._last_inventory and loop.time() - self._last_inventory < INVENTORY_PROBE_SECONDS:
+            return
+        self._last_inventory = loop.time()
+        inv = await self.gql(self.op("Inventory"))
+        listed = dig(inv, "data", "currentUser", "inventory", "dropCampaignsInProgress", default=[]) or []
+        by_id = {c.id: c for c in pool}
+        for data in listed:
+            owner = by_id.get(str(data.get("id")))
+            for d in (data.get("timeBasedDrops") or []) if owner else []:
+                drop, me = owner.drop(str(d.get("id"))), d.get("self") or {}
+                if drop is None or drop.claimed:
+                    continue
+                if me.get("isClaimed"):
+                    drop.claimed, drop.claimable = True, False
+                    continue
+                drop.current_minutes = max(drop.current_minutes, float(me.get("currentMinutesWatched") or 0))
+                if not drop.claim_ref and drop.required_minutes > 0 and drop.remaining_minutes <= 0 \
+                        and self.user_id:
+                    drop.claim_ref = me.get("dropInstanceID") or make_claim_id(self.user_id, owner.id, drop.id)
+                    drop.claimable = True
 
     async def close(self) -> None:
         await self.stop_watching()
@@ -614,7 +671,8 @@ def parse_campaign(data: dict, claimed_benefits: dict | None = None, user_id: st
             claimed=is_claimed, claimable=bool(claim_id) and not is_claimed, claim_ref=claim_id,
             starts_at=parse_time(d.get("startAt"), starts), ends_at=parse_time(d.get("endAt"), ends),
             preconditions=[str(p["id"]) for p in d.get("preconditionDrops") or [] if p.get("id")],
-            image=next((str(b["imageAssetURL"]) for b in benefits if b.get("imageAssetURL")), "")))
+            image=next((str(b["imageAssetURL"]) for b in benefits if b.get("imageAssetURL")), ""),
+            needs_sub=required <= 0 and int(d.get("requiredSubs") or 0) > 0))
     linked = bool(dig(data, "self", "isAccountConnected", default=True))
     return Campaign(platform="twitch", id=str(data["id"]), name=data.get("name", "?"),
                     game_id=str(game.get("id", "")), game_name=game.get("displayName") or game.get("name", "?"),
