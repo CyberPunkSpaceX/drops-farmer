@@ -7,7 +7,7 @@ import pytest
 
 from dropsfarmer import kick, twitch
 from dropsfarmer.config import Config, PlatformConfig, Store, load_config
-from dropsfarmer.engine import Campaign, Channel, Drop, Farmer, Platform, rank_campaigns
+from dropsfarmer.engine import Campaign, Channel, Drop, Farmer, Platform, inventory_rows, rank_campaigns
 from dropsfarmer.util import deep_merge, now, parse_time
 
 
@@ -136,6 +136,16 @@ def test_twitch_probe_reads_the_inventory_when_twitch_names_an_unknown_drop(tmp_
         assert drop.claimable and drop.claim_ref       # finished: claimed now, not at the next refresh
         await p.http.close()
     asyncio.run(go())
+
+
+def test_sub_only_drops_say_so(tmp_path):
+    data = twitch_campaign(minutes=0)
+    data["timeBasedDrops"] = data["timeBasedDrops"][:1]
+    data["timeBasedDrops"][0].update(requiredMinutesWatched=0, requiredSubs=1)
+    camp = twitch.parse_campaign(data, user_id="42")
+    cfg = PlatformConfig()
+    assert rank_campaigns([camp], cfg) == []
+    assert "sub" in inventory_rows([camp], [], cfg)[0]["skip_reason"]
 
 
 def test_twitch_discovers_campaigns_when_dashboard_is_hidden(tmp_path):

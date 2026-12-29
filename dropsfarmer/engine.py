@@ -32,6 +32,7 @@ class Drop:
     ends_at: datetime = FAR_FUTURE
     preconditions: list[str] = field(default_factory=list)
     image: str = ""                  # picture of the loot, for the web pages
+    needs_sub: bool = False          # bought with a sub, so watching can't earn it
 
     @property
     def remaining_minutes(self) -> float:
@@ -261,6 +262,9 @@ def inventory_rows(campaigns: list[Campaign], ranked: list[Campaign], cfg: Platf
             why = "game not picked"
         elif not c.linked and not cfg.include_unlinked:
             why = "account not linked"
+        elif any(d.needs_sub and not d.claimed for d in c.drops) and \
+                all(d.claimed or d.needs_sub for d in c.drops):
+            why = "needs a paid or gifted sub, watching can't earn it"
         else:
             why = "nothing left to earn"
         rows.append({
@@ -569,9 +573,10 @@ class Farmer:
                 self.log.info("No games picked, so no farming. Pick some on the /games page.")
                 await self._nap(self.config.idle_minutes * 60)
                 return
-            self._st(state="idle: nothing to mine", watching=None, error="")
-            self.log.info("Nothing to mine right now. Napping %s like a cat on a server rack.",
-                          fmt_minutes(self.config.idle_minutes))
+            only = f" (this account only farms {', '.join(cfg.own_games)})" if cfg.own_games else ""
+            self._st(state="idle: nothing to mine" + only, watching=None, error="")
+            self.log.info("Nothing to mine right now%s. Napping %s like a cat on a server rack.",
+                          only, fmt_minutes(self.config.idle_minutes))
             await self._nap(self.config.idle_minutes * 60)
             return
         blocked: dict[str, str] = {}   # game -> the account whose turn it is

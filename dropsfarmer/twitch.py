@@ -642,7 +642,8 @@ def parse_campaign(data: dict, claimed_benefits: dict | None = None, user_id: st
             claimed=is_claimed, claimable=bool(claim_id) and not is_claimed, claim_ref=claim_id,
             starts_at=parse_time(d.get("startAt"), starts), ends_at=parse_time(d.get("endAt"), ends),
             preconditions=[str(p["id"]) for p in d.get("preconditionDrops") or [] if p.get("id")],
-            image=next((str(b["imageAssetURL"]) for b in benefits if b.get("imageAssetURL")), "")))
+            image=next((str(b["imageAssetURL"]) for b in benefits if b.get("imageAssetURL")), ""),
+            needs_sub=required <= 0 and int(d.get("requiredSubs") or 0) > 0))
     linked = bool(dig(data, "self", "isAccountConnected", default=True))
     return Campaign(platform="twitch", id=str(data["id"]), name=data.get("name", "?"),
                     game_id=str(game.get("id", "")), game_name=game.get("displayName") or game.get("name", "?"),
