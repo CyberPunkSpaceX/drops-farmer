@@ -135,6 +135,7 @@ class TwitchPlatform(Platform):
         self._campaigns: list[Campaign] = []
         self._spade_url: str | None = None
         self._last_inventory = 0.0
+        self._scouted: set[str] = set()  # hidden campaigns proven to count on any drops channel
         self._last_spade = 0.0
         self._discovery = False          # True while Twitch hides the drops dashboard from us
         self._warned_discovery = False
@@ -398,7 +399,7 @@ class TwitchPlatform(Platform):
 
     async def find_channels(self, campaign: Campaign) -> list[Channel]:
         channels: list[Channel] = []
-        if self._discovery and not campaign.channels:
+        if self._discovery and not campaign.channels and campaign.id not in self._scouted:
             # we don't know which channels feed it (dashboard hidden, not seen on a live channel):
             # guessing means watching streams that don't count
             return []
@@ -409,20 +410,46 @@ class TwitchPlatform(Platform):
                 if ch and ch.game_id == campaign.game_id:
                     channels.append(ch)
         else:
-            slug = campaign.game_slug or slugify(campaign.game_name)
-            resp = await self.gql(self.op("GameDirectory", {"slug": slug, "limit": 30}))
-            for edge in dig(resp, "data", "game", "streams", "edges", default=[]) or []:
-                node = edge.get("node") or {}
-                b = node.get("broadcaster")
-                if not b:
-                    continue
-                channels.append(Channel(
-                    id=str(b["id"]), login=b["login"], display_name=b.get("displayName", ""),
-                    game_id=str(dig(node, "game", "id", default=campaign.game_id)),
-                    game_name=dig(node, "game", "name", default=campaign.game_name),
-                    viewers=int(node.get("viewersCount") or 0), stream_id=str(node.get("id", ""))))
+            channels = await self._directory(campaign.game_slug or slugify(campaign.game_name),
+                                             campaign.game_id, campaign.game_name)
         channels.sort(key=lambda c: c.viewers, reverse=True)
         return shuffle_top(channels)
+
+    async def _directory(self, slug: str, game_id: str = "", game_name: str = "") -> list[Channel]:
+        """Live channels of a game that have drops switched on."""
+        channels = []
+        resp = await self.gql(self.op("GameDirectory", {"slug": slug, "limit": 30}))
+        for edge in dig(resp, "data", "game", "streams", "edges", default=[]) or []:
+            node = edge.get("node") or {}
+            b = node.get("broadcaster")
+            if not b:
+                continue
+            channels.append(Channel(
+                id=str(b["id"]), login=b["login"], display_name=b.get("displayName", ""),
+                game_id=str(dig(node, "game", "id", default=game_id)),
+                game_name=dig(node, "game", "name", default=game_name),
+                viewers=int(node.get("viewersCount") or 0), stream_id=str(node.get("id", ""))))
+        return channels
+
+    # Twitch shows a TV login at most one campaign per channel, so a sub-only one can hide a round
+    # you earn by watching. Hidden rounds do turn up in the inventory once a minute has counted.
+    async def scout_channels(self, game: str) -> list[Channel]:
+        if not self._discovery:
+            return []
+        channels = await self._directory(slugify(game), game_name=game)
+        return sorted(channels, key=lambda c: c.viewers, reverse=True)
+
+    async def scout_minutes(self, game: str) -> dict[str, float]:
+        inv = await self.gql(self.op("Inventory"))
+        out = {}
+        for data in dig(inv, "data", "currentUser", "inventory", "dropCampaignsInProgress", default=[]) or []:
+            camp = parse_campaign(data, user_id=self.user_id)
+            if camp.game_name.casefold() == game.casefold() and any(not d.claimed for d in camp.drops):
+                out[camp.id] = camp.minutes_total
+        return out
+
+    def scouted(self, campaign_id: str) -> None:
+        self._scouted.add(campaign_id)
 
     async def check_channel(self, channel: Channel, campaign: Campaign) -> bool:
         infos = await self._stream_info([channel.login])
