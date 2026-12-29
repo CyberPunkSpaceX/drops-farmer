@@ -189,6 +189,9 @@ class Platform(abc.ABC):
         """Return the minutes accumulated for this campaign (or current drop); None if unknown."""
         return None
 
+    async def forget(self) -> None:
+        """Drop this account's login, in memory and on disk."""
+
     async def close(self) -> None:
         await self.stop_watching()
 
@@ -298,6 +301,8 @@ class Farmer:
         self.bad_channels: dict[str, float] = {}   # login -> monotonic time it's banned until
         self.current: Channel | None = None
         self._warned_unlinked: set[str] = set()
+        self._disconnecting = False
+        self.disconnected = asyncio.Event()   # set once a requested disconnect is done
         self.wake = asyncio.Event()   # set when new credentials arrive (e.g. from the login page)
         self.games = games            # GameSettings from the /games page, or None
         self.reselect = asyncio.Event()   # set when game picks change or "refresh now" is pressed
@@ -498,6 +503,25 @@ class Farmer:
             self._release()
             await self.p.close()
 
+    def disconnect(self) -> asyncio.Event:
+        """Log this account out as soon as the current heartbeat is over. Farming resumes after a new login."""
+        self.disconnected.clear()
+        self._disconnecting = True
+        self.reselect.set()   # ends a nap or the current watch
+        return self.disconnected
+
+    async def _forget_login(self) -> None:
+        await self.p.stop_watching()
+        self.current = self._stall = None
+        self.campaigns = []
+        self._release()
+        await self.p.forget()
+        self._disconnecting = False
+        self._login_alerted = True   # you know, you did it
+        self.log.info("Disconnected. Waiting for a new login on the Accounts page.")
+        self._st(state="disconnected", account="", login=None, error="", watching=None, campaigns=[], inventory=[])
+        self.disconnected.set()
+
     def _release(self, keep: str | None = None) -> None:
         if self.turns is not None:
             self.turns.release(self, keep)
@@ -505,6 +529,9 @@ class Farmer:
     async def _mine(self) -> None:
         """Mine until stopped, or until the platform says our login died."""
         while not self.stop.is_set():
+            if self._disconnecting:
+                await self._forget_login()
+                return
             try:
                 await self._cycle()
             except asyncio.CancelledError:

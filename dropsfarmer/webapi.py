@@ -91,18 +91,24 @@ def build_api(status: Any, alerts: Alerts, free: FreeGames, steam: Steam,
     if crew is not None:
         async def add_account(data: dict) -> dict:
             name = await crew.add(str(data.get("platform", "")), data.get("name", ""), data.get("games") or [])
-            return _ok(f"Added {name}. Log it in below.")
+            return _ok(f"Added {name}. Now log it in on its new card above.") | {"name": name}
 
         async def remove_account(data: dict) -> dict:
             await crew.remove(str(data.get("platform", "")), str(data.get("name", "")))
             return _ok("Removed, and its saved login deleted.")
+
+        async def disconnect(data: dict) -> dict:
+            done = await crew.disconnect(str(data.get("platform", "")), str(data.get("name", "")))
+            return _ok("Disconnected, and its saved login deleted." if done
+                       else "Disconnecting. The farmer is finishing something first, give it a minute.")
 
         async def account_games(data: dict) -> dict:
             await crew.set_games(str(data.get("platform", "")), str(data.get("name", "")), data.get("games") or [])
             return _ok("Saved. The farmer is re-choosing what to watch.")
 
         api.update({("POST", "/api/accounts/add"): add_account, ("POST", "/api/accounts/remove"): remove_account,
-                    ("POST", "/api/accounts/games"): account_games})
+                    ("POST", "/api/accounts/games"): account_games,
+                    ("POST", "/api/accounts/disconnect"): disconnect})
     for ch in CHANNELS:
         api["POST", f"/api/alerts/{ch}"] = set_channel(ch)
         api["POST", f"/api/alerts/{ch}/test"] = test_channel(ch)

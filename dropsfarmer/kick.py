@@ -162,6 +162,10 @@ class KickPlatform(Platform):
         self.store.save(self.store_key, {"session_token": self.token, "username": self.username})
         return self.username or "(kick account)"
 
+    async def forget(self) -> None:
+        self.token = self.username = ""
+        self.logout()
+
     def logout(self) -> None:
         self.store.delete(self.store_key)
 

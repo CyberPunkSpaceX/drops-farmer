@@ -152,7 +152,9 @@ function manage(platform, name, games){
 }
 document.getElementById('addform').onsubmit = async ev => { ev.preventDefault(); const f = ev.target;
   const j = await post('/api/accounts/add', {platform: f.platform.value, name: f.nick.value, games: split(f.games.value)});
-  show(document.getElementById('add-result'), j.ok, j.message); if (j.ok) f.nick.value = ''; refresh(); };
+  show(document.getElementById('add-result'), j.ok, j.message); if (!j.ok) return;
+  f.nick.value = ''; await refresh(); const c = cards[f.platform.value + ':' + j.name]; if (!c) return;
+  c.classList.add('fresh'); c.scrollIntoView({behavior:'smooth', block:'center'}); toast(true, 'Added ' + j.name + '. Now log it in.'); };
 
 const cards = {}, needed = {};
 function card(key, p){
@@ -189,6 +191,13 @@ function card(key, p){
             el('li', {text: 'On kick.com, logged in as this account, click the bookmark. A new tab opens here and logs the farmer in.'})),
           el('p', {class: 'muted', text: 'Some browsers hide the cookie from bookmarks. If so, this page tells you and you use the steps above.'}))));
   }
+  const off = el('button', {class:'sm ghost', text:'Disconnect'}); let armed;
+  off.onclick = async () => {
+    if (!armed) { armed = setTimeout(() => { armed = 0; off.textContent = 'Disconnect'; }, 5000); off.textContent = 'Really disconnect it?'; return; }
+    clearTimeout(armed); off.disabled = true; off.textContent = 'Disconnecting, up to 30 seconds...';
+    const j = await post('/api/accounts/disconnect', {platform: p.platform, name: acct}); toast(j.ok, j.message);
+    armed = 0; off.disabled = false; off.textContent = 'Disconnect'; refresh(); };
+  sec.children[0].after(el('div', {id: 'off-' + key, hidden: ''}, off, el('span', {class:'muted', text:'  Stops farming and deletes the saved login here. You can then log in as someone else.'})));
   if (p.added) sec.append(manage(p.platform, acct, p.games || []));
   return el('section', {}, el('h2', {}, plat(p.platform), ' ' + label), sec);
 }
@@ -203,11 +212,12 @@ async function refresh(){
     const st = document.getElementById('state-' + key);
     const who = p.platform + ':' + (p.account || '').toLowerCase(), twin = p.account && seen[who];
     if (p.account) seen[who] = seen[who] || p.account_name || 'default';
-    if (twin) show(st, false, 'Logged in as ' + p.account + ', the same account as "' + twin + '". You were probably still logged in to that one in your browser. Remove this entry, log out of ' + (TITLES[p.platform]) + ' in the browser, and add it again.');
+    if (twin) show(st, false, 'Logged in as ' + p.account + ', the same account as "' + twin + '". You were probably still logged in to that one in your browser. Disconnect it, log out of ' + (TITLES[p.platform]) + ' in the browser, and log in here again.');
     else if (p.account) show(st, true, 'Logged in as ' + p.account + ' (' + p.state + ')');
     else show(st, false, p.state + (p.error ? ': ' + p.error : ''));
     // Open the guide when a login is needed and fold it away once logged in, but only when that changes,
     // so it never fights someone who opened or closed it by hand.
+    document.getElementById('off-' + key).hidden = !p.account;
     const need = !p.account && (!!p.login || /^needs login/.test(p.state || ''));
     const guide = document.getElementById('guide-' + key);
     if (need && !needed[key]) guide.open = true; else if (p.account && needed[key]) guide.open = false;
@@ -242,20 +252,22 @@ setInterval(refresh, 4000);
 
 LOGIN_BODY = f"""
 <h1>{icon("user")} Accounts &amp; Login</h1>
-<p class="sub">Which Twitch and Kick accounts the farmer uses. Logins are saved in the farmer's data volume and never leave this server. When one needs a new login, its steps open below by themselves.</p>
+<p class="sub">Which Twitch and Kick accounts the farmer uses. Logins are saved in the farmer's data volume and never leave this server. When one needs a new login, its steps open below by themselves. <a href="#add">Add another account</a></p>
 <p id="global-result" class="muted" role="status"></p>
 <div id="accounts"></div>
-<section><h2>Add another account</h2><div class="in">
-<p>One Twitch or Kick login delivers to one game account per game. So one login can cover one EVE account <b>and</b> one Rust account, and each extra EVE or Rust account needs a login of its own.</p>
+<section id="add"><h2>Add another account</h2><div class="in">
+<p>Start here. Logging in on Twitch or linking your game account doesn't add anything to the farmer until you've done step 1.</p>
+<h3>1. Add it to the farmer</h3>
 <form id="addform" class="addacct"><label class="f">Site<select name="platform"><option value="twitch">Twitch</option><option value="kick">Kick</option></select></label>
-<label class="f">Nickname<input type="text" name="nick" required maxlength="32" placeholder="eve-2" autocomplete="off"></label>
+<label class="f">Nickname (optional)<input type="text" name="nick" maxlength="32" placeholder="eve-2" autocomplete="off"></label>
 <label class="f">Only farm these games (optional)<input type="text" name="games" placeholder="EVE Online, Rust" autocomplete="off"></label>
 <button>Add account</button></form>
 <p id="add-result" class="muted" role="status"></p>
-<details><summary>Which game account gets the drops?</summary><ol>
-<li>In your browser, log in to Twitch or Kick as the login you're adding. A private window per account keeps them apart.</li>
-<li>In that same window, link the game account: <a href="https://twitch.facepunch.com/connect" target="_blank" rel="noopener">Rust on Twitch</a>, <a href="https://kick.facepunch.com/connect" target="_blank" rel="noopener">Rust on Kick</a>, or the Connect link on EVE's campaign at <a href="https://www.twitch.tv/drops/campaigns" target="_blank" rel="noopener">twitch.tv/drops</a>. Check that the right Steam or EVE account is logged in before you confirm.</li>
-<li>EVE items arrive in the Redeeming section of that EVE account. Rust skins arrive in that Steam inventory.</li></ol></details>
+<h3>2. Log it in</h3>
+<p>A new card for this account opens on this page. Follow its steps in a <b>private browser window</b>, so you don't log in your first account again.</p>
+<h3>3. Link the game account</h3>
+<p>In that same private window, link <a href="https://twitch.facepunch.com/connect" target="_blank" rel="noopener">Rust on Twitch</a>, <a href="https://kick.facepunch.com/connect" target="_blank" rel="noopener">Rust on Kick</a>, or EVE with the Connect link on its campaign at <a href="https://www.twitch.tv/drops/campaigns" target="_blank" rel="noopener">twitch.tv/drops</a>. Check that the right Steam or EVE account is logged in before you confirm. EVE items arrive in that account's Redeeming section, Rust skins in that Steam inventory.</p>
+<p class="muted">One Twitch or Kick login delivers to one game account per game. So one login can cover one EVE account <b>and</b> one Rust account, and each extra EVE or Rust account needs a login of its own.</p>
 <p class="muted">Only add accounts that are yours. Automated watching probably breaks the Twitch and Kick rules, and every account you add can be banned for it.</p>
 </div></section>
 <p class="muted">Anyone who can open this page can log the farmer into a different account, so keep it LAN/VPN-only.</p>

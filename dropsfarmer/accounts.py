@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from dataclasses import replace
 from typing import Any, Callable
 
@@ -57,6 +58,10 @@ class AccountBook:
     def add(self, platform: str, name: Any, games: Any) -> PlatformConfig:
         if platform in PLATFORMS and not getattr(self.config, platform).enabled:
             raise ValueError(f"{platform.capitalize()} is switched off in this farmer's config.toml.")
+        name = re.sub(r"[^a-z0-9_-]+", "-", str(name).strip().lower()).strip("-_")[:32]   # "EVE 2" -> "eve-2"
+        if not name and platform in PLATFORMS:
+            taken = {a.account for a in self.config.accounts_for(platform)} | {e["name"] for e in self.data[platform]}
+            name = next(n for n in (f"account-{i}" for i in range(2, 99)) if n not in taken)
         entry = self._insert(platform, name, games)
         self._save()
         return self.cfg(platform, entry)
@@ -139,7 +144,12 @@ class Crew:
     async def add(self, platform: str, name: Any, games: Any) -> str:
         if self.stopping:
             raise ValueError("The farmer is shutting down. Try again in a minute.")
-        cfg = self.book.add(platform, name, games)
+        try:
+            cfg = self.book.add(platform, name, games)
+        except ValueError as exc:
+            log.warning("Didn't add a %s account: %s", platform, exc)
+            raise
+        log.info("Added %s account %s. It needs a login next.", platform, cfg.account)
         f = self.make_farmer(self.make_platform(platform, cfg), cfg)
         self.enlist(f, added=True)
         self.start(f)
@@ -147,6 +157,7 @@ class Crew:
 
     async def remove(self, platform: str, name: str) -> None:
         self.book.remove(platform, name)
+        log.info("Removed %s account %s.", platform, name)
         key = f"{platform}:{name}"
         f, task = self.farmers.pop(key, None), self.tasks.get(key)
         self.status.actions.pop(f"{platform}_token:{name}", None)
@@ -157,6 +168,17 @@ class Crew:
                 task.cancel()
             f.p.logout()   # type: ignore[attr-defined]
         self.status.platforms.pop(key, None)
+
+    async def disconnect(self, platform: str, name: str) -> bool:
+        """Log an account out but keep it on the list. False = still finishing up."""
+        f = self.farmers.get(platform if name == "default" else f"{platform}:{name}")
+        if f is None or not self.status.p(f.p.key).get("account"):
+            raise ValueError("That account isn't logged in.")
+        try:
+            await asyncio.wait_for(f.disconnect().wait(), 40)   # a heartbeat takes about 20 seconds
+        except asyncio.TimeoutError:
+            return False
+        return True
 
     async def set_games(self, platform: str, name: str, games: Any) -> None:
         saved = self.book.set_games(platform, name, games)

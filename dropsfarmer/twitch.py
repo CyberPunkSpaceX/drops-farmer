@@ -224,6 +224,16 @@ class TwitchPlatform(Platform):
                     return
             log.warning("Device code expired. Fetching a fresh one.")
 
+    async def forget(self) -> None:
+        token, self.access_token, self.user_id, self.login_name = self.access_token, "", "", ""
+        self._campaigns = []
+        self.logout()
+        try:   # the token is gone from here either way; this makes it useless to anyone else
+            await self.http.request("POST", "https://id.twitch.tv/oauth2/revoke", retries=1, ok_statuses=(400, 404),
+                                    data={"client_id": self.client.client_id, "token": token})
+        except Exception as exc:
+            log.warning("Couldn't tell Twitch to cancel the old login (%s). It's deleted here.", exc)
+
     def logout(self) -> None:
         self.store.delete(self.store_key)
 

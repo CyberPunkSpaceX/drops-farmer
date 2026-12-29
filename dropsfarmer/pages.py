@@ -40,6 +40,7 @@ button:hover,.btn:hover{background:var(--brand2)} button:disabled{opacity:.5;cur
 input[type=search],input[type=text],input[type=password],input[type=number],textarea{width:100%;padding:10px 12px;border:1px solid rgba(255,255,255,.16);border-radius:7px;background:#20202f;color:var(--fg);font:14px/1.4 inherit;font-family:inherit}
 select{width:100%;margin-top:5px;padding:10px 12px;border:1px solid rgba(255,255,255,.16);border-radius:7px;background:#20202f;color:var(--fg);font:14px/1.4 inherit;font-family:inherit}
 .cmd{position:relative;margin:8px 0} .cmd pre{margin:0;padding:12px 90px 12px 14px;background:var(--deep);border:1px solid var(--line);border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.6 ui-monospace,monospace} .cmd button{position:absolute;right:8px;top:8px;background:var(--card)}
+.fresh{border-color:var(--brand2);box-shadow:0 0 0 3px rgba(124,58,237,.3)}
 .addacct{display:grid;grid-template-columns:130px 1fr 1fr auto;gap:0 14px;align-items:end} .addacct button{margin-bottom:12px} @media (max-width:860px){.addacct{grid-template-columns:1fr}}
 textarea{min-height:70px;font-family:ui-monospace,monospace;font-size:13px} label.f{display:block;font-size:13px;margin:0 0 12px} label.f input{margin-top:5px} .two{display:grid;grid-template-columns:1fr 1fr;gap:0 16px}
 .badge{display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:700;padding:2px 8px;border-radius:5px;background:rgba(255,255,255,.08);white-space:nowrap}
